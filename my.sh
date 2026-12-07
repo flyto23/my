@@ -3,7 +3,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.0.8"
+MY_VERSION="1.1.2"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -75,12 +75,23 @@ read_tty() {
     printf '%s' "$out"
 }
 
+# 直接写控制终端：避免提示被 $(...) 捕获后在屏幕上看不到
+tty_print() {
+    printf '%s\n' "$*" >/dev/tty 2>/dev/null || printf '%s\n' "$*" >&2
+}
+
+# 校验失败的红色提示：这些函数都在 $(...) 里被调用，用 red 会被静默吞掉
+tty_red() {
+    local msg="${RED}$*${RESET}"
+    printf '%b\n' "$msg" >/dev/tty 2>/dev/null || printf '%b\n' "$msg" >&2
+}
+
 ask() {
     local input def="${2:-}"
     input=$(read_tty "$1${def:+ [$def]}: ")
+    # 直接回车时把真正生效的默认值回显，否则终端上只有一个空行，看起来像没采用默认值
     if [ -z "$input" ] && [ -n "$def" ]; then
-        # 直接回车时把实际生效的默认值回显到终端，避免看起来“没使用默认值”
-        printf '%s\n' "$def" >/dev/tty 2>/dev/null || true
+        tty_print "  → 已采用默认值：$def"
     fi
     printf '%s' "${input:-$def}"
 }
@@ -94,7 +105,7 @@ rand_str() {
     if command -v openssl >/dev/null 2>&1; then
         openssl rand -base64 64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c "$n"
     else
-        head -c 512 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-"$n"
+        head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-"$n"
     fi
 }
 
@@ -149,7 +160,7 @@ port_taken() {
 
 pick_port() {
     local p i
-    for i in $(seq 1 80); do
+    for i in $(seq 1 50); do
         p=$((11000 + RANDOM % 18902))
         port_taken "$p" || { printf '%s' "$p"; return; }
     done
@@ -161,11 +172,11 @@ ask_port() {
     while true; do
         p=$(ask "$label" "$def")
         if ! [[ "$p" =~ ^[0-9]+$ ]] || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
-            red "  端口必须是 1-65535 之间的数字"
+            tty_red "  端口必须是 1-65535 之间的数字"
         elif [ "$p" = "80" ]; then
-            red "  80 端口不可用，请换一个"
+            tty_red "  80 端口不可用，请换一个"
         elif port_taken "$p" "$allow"; then
-            red "  端口 $p 已被占用，请换一个"
+            tty_red "  端口 $p 已被占用，请换一个"
         else
             printf '%s' "$p"; return
         fi
@@ -177,7 +188,7 @@ ask_user() {
     while true; do
         v=$(ask "$1" "$2")
         [[ "$v" =~ ^[A-Za-z0-9_.@-]{1,64}$ ]] && { printf '%s' "$v"; return; }
-        red "  用户名仅支持字母、数字、_ . @ -（1-64 位）"
+        tty_red "  用户名仅支持字母、数字、_ . @ -（1-64 位）"
     done
 }
 
@@ -189,7 +200,7 @@ ask_pass() {
 '* && "$v" != *$''* ]]; then
             printf '%s' "$v"; return
         fi
-        red "  密码需为 6-128 位且不能包含换行"
+        tty_red "  密码需为 6-128 位且不能包含换行"
     done
 }
 
@@ -200,7 +211,7 @@ ask_psk() {
         if [ "${#v}" -ge 12 ] && [ "${#v}" -le 255 ] && [[ "$v" =~ ^[A-Za-z0-9._~+/=@%^\&\*!\?-]+$ ]]; then
             printf '%s' "$v"; return
         fi
-        red "  PSK 需为 12-255 位，仅支持字母、数字和 . _ ~ + / = @ % ^ & * ! ? -"
+        tty_red "  PSK 需为 12-255 位，仅支持字母、数字和 . _ ~ + / = @ % ^ & * ! ? -"
     done
 }
 
@@ -212,7 +223,7 @@ ask_domain() {
         if [[ "$v" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ "$v" == *.* ]]; then
             printf '%s' "$v"; return
         fi
-        red "  请输入有效域名，例如 example.com"
+        tty_red "  请输入有效域名，例如 example.com"
     done
 }
 
@@ -223,7 +234,7 @@ ask_dns() {
         if [[ "$v" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$v" != *" "* ]] || [[ "$v" == *:*:* ]]; then
             printf '%s' "$v"; return
         fi
-        red "  请输入有效的 DNS IP，例如 1.1.1.1 或 2606:4700:4700::1111"
+        tty_red "  请输入有效的 DNS IP，例如 1.1.1.1 或 2606:4700:4700::1111"
     done
 }
 
@@ -237,8 +248,8 @@ default_dns() {
 
 public_ipv4() {
     local ip u
-    for u in https://api.ipify.org https://ifconfig.me https://ipinfo.io/ip https://ipv4.icanhazip.com; do
-        ip=$(curl -4 -fsS --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]') || true
+    for u in https://api.ipify.org https://ifconfig.me https://ipv4.icanhazip.com; do
+        ip=$(curl -4 -fsS --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]') || true
         [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && { printf '%s' "$ip"; return; }
     done
 }
@@ -246,7 +257,7 @@ public_ipv4() {
 public_ipv6() {
     local ip u
     for u in https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.co; do
-        ip=$(curl -6 -fsS --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]') || true
+        ip=$(curl -6 -fsS --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]') || true
         if [[ "$ip" == *:*:* ]]; then
             case "$ip" in fe80:*|fc*|fd*) ;; *) printf '%s' "$ip"; return ;; esac
         fi
@@ -259,14 +270,14 @@ public_ipv6() {
 
 latest_mieru_version() {
     local json v
-    json=$(curl -fsSL --max-time 12 https://api.github.com/repos/enfein/mieru/releases/latest 2>/dev/null) || true
+    json=$(curl -fsSL --max-time 8 https://api.github.com/repos/enfein/mieru/releases/latest 2>/dev/null) || true
     v=$(printf '%s\n' "$json" | sed -n 's/.*"tag_name":[[:space:]]*"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' | sed -n '1p')
     [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && printf '%s' "$v" || printf '%s' "$MIERU_FALLBACK"
 }
 
 latest_snell_version() {
     local v
-    v=$(curl -sL --max-time 15 "https://kb.nssurge.com/surge-knowledge-base/release-notes/snell" 2>/dev/null \
+    v=$(curl -sL --max-time 10 "https://kb.nssurge.com/surge-knowledge-base/release-notes/snell" 2>/dev/null \
         | grep -oE "snell-server-v6\.[0-9]+\.[0-9]+[a-zA-Z0-9]*" \
         | sed 's/^snell-server-//' \
         | grep -viE 'rc|beta|alpha' \
@@ -278,15 +289,13 @@ latest_snell_version() {
 
 open_port() {
     local p="$1"
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep 'Status: active' >/dev/null; then
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
         ufw allow "$p/tcp" >/dev/null 2>&1 || true
         FW_TYPE="ufw"
-        echo "  ufw 已放行 TCP $p"
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="$p/tcp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
         FW_TYPE="firewalld"
-        echo "  firewalld 已放行 TCP $p"
     fi
     [ "$p" = "80" ] && [ -d "$APP_DIR" ] && : > "$APP_DIR/.port80"
 }
@@ -309,6 +318,17 @@ STATE_VARS=(
     FW_TYPE CADDY_INSTALLED SNELL_USER_CREATED
 )
 
+init_defaults() {
+    INSTALL_DONE="${INSTALL_DONE:-0}"
+    SNELL_MODE="${SNELL_MODE:-default}"
+    SNELL_DNS="${SNELL_DNS:-1.1.1.1}"
+    SNELL_IPV6="${SNELL_IPV6:-false}"
+    NAIVE_PORT="${NAIVE_PORT:-443}"
+    FW_TYPE="${FW_TYPE:-none}"
+    CADDY_INSTALLED="${CADDY_INSTALLED:-0}"
+    SNELL_USER_CREATED="${SNELL_USER_CREATED:-0}"
+}
+
 save_state() {
     local k
     mkdir -p "$APP_DIR"
@@ -324,35 +344,49 @@ save_state() {
 
 load_state() {
     [ -f "$STATE_FILE" ] || return 1
-    # state.env 里也保存了 MY_VERSION；旧的 state.env 不应覆盖当前脚本版本。
+    # state.env 里也存了 MY_VERSION，不能让它覆盖当前脚本版本
     local saved_ver="$MY_VERSION"
     # shellcheck disable=SC1090
     . "$STATE_FILE"
     MY_VERSION="$saved_ver"
-    INSTALL_DONE="${INSTALL_DONE:-0}"
-    SNELL_MODE="${SNELL_MODE:-default}"
-    SNELL_DNS="${SNELL_DNS:-1.1.1.1}"
-    SNELL_IPV6="${SNELL_IPV6:-false}"
-    NAIVE_PORT="${NAIVE_PORT:-443}"
-    FW_TYPE="${FW_TYPE:-none}"
-    CADDY_INSTALLED="${CADDY_INSTALLED:-0}"
-    SNELL_USER_CREATED="${SNELL_USER_CREATED:-0}"
+    init_defaults
 }
 
 # ── 安装准备与交互 ────────────────────────────────────────────────────────────
 
-prepare_system() {
-    info "安装基础依赖"
+apt_ensure_pkgs() {
+    local need=() pkg cmd pair
+    for pair in "curl:curl" "ca-certificates:" "unzip:unzip" "openssl:openssl" "gpg:gpg" "iproute2:ip"; do
+        pkg="${pair%%:*}"
+        cmd="${pair#*:}"
+        if [ -n "$cmd" ]; then
+            command -v "$cmd" >/dev/null 2>&1 || need+=("$pkg")
+        else
+            dpkg -s "$pkg" >/dev/null 2>&1 || need+=("$pkg")
+        fi
+    done
+    [ "${#need[@]}" -eq 0 ] && return 0
+
+    info "安装缺失基础依赖（${need[*]}）"
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq curl ca-certificates unzip jq openssl gnupg iproute2 >/dev/null 2>&1 || true
-    command -v curl >/dev/null 2>&1 || die "curl 安装失败，请检查网络"
+    if [ ! -d /var/lib/apt/lists ] || [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null)" ]; then
+        apt-get update -qq >/dev/null 2>&1 || true
+    fi
+    apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || {
+        apt-get update -qq >/dev/null 2>&1 || true
+        apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || true
+    }
+    command -v curl >/dev/null 2>&1 || die "curl 不可用，请检查网络"
+}
+
+prepare_system() {
+    apt_ensure_pkgs
 }
 
 check_conflicts() {
     [ -f "$STATE_FILE" ] && return 0
     local c
-    for c in mita mieru caddy snell-server; do
+    for c in mita caddy snell-server; do
         if command -v "$c" >/dev/null 2>&1 || dpkg -s "$c" >/dev/null 2>&1; then
             die "检测到系统已安装 $c。为避免破坏现有配置，请先手动卸载后再运行本脚本"
         fi
@@ -379,16 +413,17 @@ prompt_mieru() {
 }
 
 choose_snell_mode() {
-    local cur="${1:-default}" def="1" c
-    case "$cur" in unshaped) def="2" ;; unsafe-raw) def="3" ;; esac
-    echo "  加密模式：1) default  2) unshaped  3) unsafe-raw"
+    local cur="${1:-default}" def="default" c
+    case "$cur" in unshaped) def="unshaped" ;; unsafe-raw) def="unsafe-raw" ;; esac
+    # 本函数在 $(...) 里被调用，echo 会被命令替换吞掉，必须写终端
+    tty_print "  加密模式：1) default  2) unshaped  3) unsafe-raw"
     while true; do
         c=$(ask "  选择" "$def")
         case "$c" in
             1|default) printf 'default'; return ;;
             2|unshaped) printf 'unshaped'; return ;;
             3|unsafe-raw) printf 'unsafe-raw'; return ;;
-            *) red "  请输入 1-3" ;;
+            *) tty_red "  请输入 1-3" ;;
         esac
     done
 }
@@ -423,49 +458,51 @@ prompt_naive() {
 
 ensure_mita() {
     command -v mita >/dev/null 2>&1 && return 0
-    # 注意：mieru_*.deb 是客户端（提供 mieru 命令），mita_*.deb 才是服务端。
-    # 必须下载 mita_*，否则装完没有 mita 命令，安装会静默失败。
-    local latest file="" url tmp v cand
-    tmp=$(mktemp -d)
+    # 关键：mieru_*.deb 是客户端（只提供 mieru 命令），mita_*.deb 才是服务端。
+    # 先试 mieru_*.deb 会“下载/安装都成功”，但没有 mita 命令，整步静默失败。
+    local latest file="" url tmp v
+    tmp=$(mktemp -d) || { red "创建临时目录失败"; return 1; }
     latest=$(latest_mieru_version)
     for v in "$latest" "$MIERU_FALLBACK"; do
-        [ -z "$v" ] && continue
-        cand="mita_${v}_amd64.deb"
-        url="https://github.com/enfein/mieru/releases/download/v${v}/${cand}"
-        if curl -fsSL --retry 2 -o "$tmp/$cand" "$url"; then
-            file="$cand"
+        [ -n "$v" ] || continue
+        file="mita_${v}_amd64.deb"
+        url="https://github.com/enfein/mieru/releases/download/v${v}/${file}"
+        if curl -fsSL --retry 2 --connect-timeout 8 --max-time 90 -o "$tmp/$file" "$url"; then
             info "下载 mita v$v"
             break
         fi
-        [ "$v" = "$MIERU_FALLBACK" ] && break
+        file=""
     done
     if [ -z "$file" ]; then
         rm -rf "$tmp"
-        red "下载 mita 服务端安装包失败（尝试版本：${latest:-未知} / $MIERU_FALLBACK）"
+        red "下载 mita 服务端安装包失败（已尝试：${latest:-未知} / $MIERU_FALLBACK）"
         return 1
     fi
-    if curl -fsSL --retry 2 -o "$tmp/$file.sha256.txt" "$url.sha256.txt" 2>/dev/null; then
-        (cd "$tmp" && sha256sum -c "$file.sha256.txt" >/dev/null) || { rm -rf "$tmp"; red "mita 校验失败"; return 1; }
+    if curl -fsSL --retry 2 --connect-timeout 8 --max-time 30 -o "$tmp/$file.sha256.txt" "${url}.sha256.txt" 2>/dev/null; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            ( cd "$tmp" && sha256sum -c "$file.sha256.txt" >/dev/null 2>&1 ) \
+                || { rm -rf "$tmp"; red "mita 安装包校验失败：$file"; return 1; }
+        fi
     fi
     if ! dpkg -i "$tmp/$file" >/dev/null 2>&1; then
         apt-get -f install -y -qq >/dev/null 2>&1 || true
         if ! dpkg -i "$tmp/$file" >/dev/null 2>&1; then
             rm -rf "$tmp"
-            red "mita 安装失败：dpkg -i $file"
+            red "mita 安装失败：$file（手动执行 dpkg -i 可看详细原因）"
             return 1
         fi
     fi
     rm -rf "$tmp"
     if ! command -v mita >/dev/null 2>&1; then
-        red "mita 已安装但找不到命令，请检查 /usr/bin/mita 是否存在"
+        red "mita 包已安装但找不到 mita 命令（可用 dpkg -L mita 查看文件位置）"
         return 1
     fi
 }
 
 apply_mieru() {
     local cfg i st
-    command -v mita >/dev/null 2>&1 || { red "未找到 mita 命令，请先安装 mieru 服务端"; return 1; }
-    cfg=$(mktemp)
+    command -v mita >/dev/null 2>&1 || { red "未找到 mita 命令，mieru 服务端没有装好"; return 1; }
+    cfg=$(mktemp) || { red "创建临时文件失败"; return 1; }
     cat > "$cfg" <<EOF
 {
   "portBindings": [ { "port": $MIERU_PORT, "protocol": "TCP" } ],
@@ -481,12 +518,12 @@ EOF
     systemctl enable mita >/dev/null 2>&1 || true
     mita stop >/dev/null 2>&1 || true
     mita start >/dev/null 2>&1 || systemctl restart mita >/dev/null 2>&1 || true
-    for i in $(seq 1 15); do
+    for i in $(seq 1 12); do
         st=$(mita status 2>/dev/null)
         case "$st" in *RUNNING*) return 0 ;; esac
         sleep 1
     done
-    red "mita 未能启动，请查看：journalctl -u mita -n 50"
+    red "mita 未能启动（当前状态：${st:-未知}），请查看：journalctl -u mita -n 50"
     return 1
 }
 
@@ -504,8 +541,7 @@ ensure_snell_binary() {
     url="https://dl.nssurge.com/snell/snell-server-${ver}-linux-amd64.zip"
     info "下载 Snell $ver"
     tmp=$(mktemp -d)
-    curl -fL --retry 2 --connect-timeout 10 --max-time 120 -o "$tmp/snell.zip" "$url" \
-        && unzip -t -q "$tmp/snell.zip" >/dev/null 2>&1 \
+    curl -fL --retry 2 --connect-timeout 8 --max-time 90 -o "$tmp/snell.zip" "$url" \
         && unzip -o -q "$tmp/snell.zip" -d "$tmp" \
         && install -m 755 "$tmp/snell-server" "$SNELL_BIN" \
         || { rm -rf "$tmp"; red "安装 Snell 失败"; return 1; }
@@ -561,7 +597,7 @@ EOF
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable snell >/dev/null 2>&1 || true
     systemctl restart snell >/dev/null 2>&1 || true
-    for i in $(seq 1 10); do
+    for i in $(seq 1 8); do
         systemctl is-active --quiet snell && return 0
         sleep 1
     done
@@ -584,7 +620,7 @@ ensure_caddy_pkg() {
         | gpg --dearmor -o "$CADDY_KEYRING" --yes >/dev/null 2>&1 || true
     printf 'deb [signed-by=%s] https://dl.cloudsmith.io/public/caddy/stable/debian/deb any-version main\n' "$CADDY_KEYRING" > "$CADDY_LIST"
     apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq caddy >/dev/null 2>&1 || { red "Caddy 安装失败"; return 1; }
+    apt-get install -y -qq --no-install-recommends caddy >/dev/null 2>&1 || { red "Caddy 安装失败"; return 1; }
     command -v caddy >/dev/null 2>&1 && CADDY_INSTALLED="1"
 }
 
@@ -595,7 +631,7 @@ ensure_naive_binary() {
     local tmp
     tmp=$(mktemp -d)
     info "下载 NaiveProxy Caddy"
-    curl -fL --retry 2 --connect-timeout 10 --max-time 120 -o "$tmp/caddy.tar.xz" "$CADDY_NAIVE_URL" \
+    curl -fL --retry 2 --connect-timeout 8 --max-time 90 -o "$tmp/caddy.tar.xz" "$CADDY_NAIVE_URL" \
         && tar -xf "$tmp/caddy.tar.xz" -C "$tmp" \
         && [ -f "$tmp/caddy-forwardproxy-naive/caddy" ] \
         && install -m 755 "$tmp/caddy-forwardproxy-naive/caddy" /usr/bin/caddy \
@@ -615,7 +651,6 @@ apply_naive() {
 }
 
 $hosts {
-  tls
   forward_proxy {
     basic_auth "$(caddy_escape "$NAIVE_USER")" "$(caddy_escape "$NAIVE_PASS")"
     hide_ip
@@ -651,11 +686,11 @@ EOF
     fi
     systemctl enable caddy >/dev/null 2>&1 || true
     systemctl restart caddy >/dev/null 2>&1 || true
-    for i in $(seq 1 10); do
+    for i in $(seq 1 8); do
         systemctl is-active --quiet caddy && return 0
         sleep 1
     done
-    yellow "Caddy 未进入运行状态，通常是域名解析未生效或证书申请失败（查看：journalctl -u caddy -n 50）"
+    yellow "Caddy 未进入运行状态，请检查域名解析与 80/端口放行（查看：journalctl -u caddy -n 50）"
     return 1
 }
 
@@ -727,9 +762,6 @@ build_mihomo() {
     {
         cat <<'EOF'
 # mihomo / Clash Meta 配置 —— 由 my 生成
-# 本文件包含 mieru、Snell、NaiveProxy 三种协议的节点
-# 兼容性：客户端需支持 mieru / naive；不支持时请注释掉对应节点，否则整份 YAML 校验会失败。
-# Snell 需客户端支持 version 6；NaiveProxy 默认校验证书（sni），仅自签证书才考虑 skip-cert-verify。
 mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -859,55 +891,25 @@ $(join_csv ${SB_OUTS+"${SB_OUTS[@]}"}),
 }
 EOF
     chmod 600 "$outfile"
-    if command -v jq >/dev/null 2>&1 && jq . "$outfile" > "$outfile.tmp" 2>/dev/null; then
-        chmod 600 "$outfile.tmp"; mv -f "$outfile.tmp" "$outfile"
-    else
-        rm -f "$outfile.tmp"
-    fi
 }
 
-singbox_single_outbound_json() {
-    local tag="$1" proto="$2" host="$3"
-    case "$proto" in
-        mieru)
-            printf '{"type":"mieru","tag":"%s","server":"%s","server_port":%s,"transport":"TCP","username":"%s","password":"%s","multiplexing":"MULTIPLEXING_LOW"}' \
-                "$(json_escape "$tag")" "$(json_escape "$host")" "$MIERU_PORT" "$(json_escape "$MIERU_USER")" "$(json_escape "$MIERU_PASS")"
-            ;;
-        snell)
-            printf '{"type":"snell","tag":"%s","server":"%s","server_port":%s,"psk":"%s","version":6,"mode":"%s"}' \
-                "$(json_escape "$tag")" "$(json_escape "$host")" "$SNELL_PORT" "$(json_escape "$SNELL_PSK")" "$(json_escape "$SNELL_MODE")"
-            ;;
-        naive)
-            printf '{"type":"naive","tag":"%s","server":"%s","server_port":%s,"username":"%s","password":"%s","tls":{"enabled":true,"server_name":"%s"}}' \
-                "$(json_escape "$tag")" "$(json_escape "$host")" "$NAIVE_PORT" "$(json_escape "$NAIVE_USER")" "$(json_escape "$NAIVE_PASS")" "$(json_escape "$host")"
-            ;;
-    esac
-}
-
-share_stack_lines() {
-    local stack="$1" tag_s="$2" raw_ip="$3" bracket_host="$4" ndom="$5" mu mp sp sm nu np lbl
+share_stack_block() {
+    local stack="$1" tag_s="$2" bracket_host="$3" ndom="$4" mu mp sp sm nu np lbl
     mu=$(urlencode "$MIERU_USER"); mp=$(urlencode "$MIERU_PASS")
     sp=$(urlencode "$SNELL_PSK"); sm=$(urlencode "$SNELL_MODE")
     nu=$(urlencode "$NAIVE_USER"); np=$(urlencode "$NAIVE_PASS")
     lbl=$(urlencode "my-naive-$tag_s")
 
-    echo "[mieru $stack] mierus://$mu:$mp@$bracket_host?profile=my-mieru-$tag_s&port=$MIERU_PORT&protocol=TCP&multiplexing=MULTIPLEXING_LOW#my-mieru-$tag_s"
-    echo "[snell $stack] snell://$sp@$bracket_host:$SNELL_PORT?version=6&mode=$sm#my-snell-$tag_s"
-    echo "[naive $stack] naive://$nu:$np@$ndom:$NAIVE_PORT?sni=$ndom#$lbl"
-    echo "[naive $stack] naive+https://$nu:$np@$ndom:$NAIVE_PORT?sni=$ndom#$lbl"
-
-    echo "[Throne JSON - mieru $stack] $(singbox_single_outbound_json "my-mieru-$tag_s" mieru "$raw_ip")"
-    echo "[Throne JSON - snell $stack] $(singbox_single_outbound_json "my-snell-$tag_s" snell "$raw_ip")"
-    echo "[Throne JSON - naive $stack] $(singbox_single_outbound_json "my-naive-$tag_s" naive "$ndom")"
+    echo "$stack"
+    echo "mierus://$mu:$mp@$bracket_host?profile=my-mieru-$tag_s&port=$MIERU_PORT&protocol=TCP&multiplexing=MULTIPLEXING_LOW#my-mieru-$tag_s"
+    echo "snell://$sp@$bracket_host:$SNELL_PORT?version=6&mode=$sm#my-snell-$tag_s"
+    echo "naive://$nu:$np@$ndom:$NAIVE_PORT?sni=$ndom#$lbl"
 }
 
 build_share() {
     {
-        echo "# my 分享链接与 Throne 可用 sing-box 出站 JSON"
-        echo "# 说明：标准链接可直接导入支持的客户端；Throne 若无法识别部分协议链接，可直接复制 [Throne JSON ...] 后的单行 JSON 导入"
-        echo
-        [ -n "$SERVER_IP4" ] && share_stack_lines "IPv4" "v4" "$SERVER_IP4" "$SERVER_IP4" "$NAIVE_V4_DOMAIN"
-        [ -n "$SERVER_IP6" ] && share_stack_lines "IPv6" "v6" "$SERVER_IP6" "[$SERVER_IP6]" "$NAIVE_V6_DOMAIN"
+        [ -n "$SERVER_IP4" ] && share_stack_block "V4" "v4" "$SERVER_IP4" "$NAIVE_V4_DOMAIN"
+        [ -n "$SERVER_IP6" ] && share_stack_block "V6" "v6" "[$SERVER_IP6]" "$NAIVE_V6_DOMAIN"
     } > "$SHARE_FILE"
     chmod 600 "$SHARE_FILE"
 }
@@ -921,32 +923,23 @@ generate_client_files() {
 }
 
 show_info() {
-    local f missing="" c
+    local f missing=""
     for f in "$SHARE_FILE" "$YAML_FILE" "$SINGBOX_FILE" "$MIERU_JSON_FILE"; do
-        [ -f "$f" ] || missing="$missing $f"
+        [ -f "$f" ] || missing="1"
     done
     if [ -n "$missing" ]; then
-        yellow "检测到以下配置文件缺失：$missing"
-        c=$(read_tty "是否现在生成？[Y/n]: ")
-        case "$c" in
-            n|N|no|NO) yellow "已跳过生成，仅显示现有信息" ;;
-            *) generate_client_files || { red "生成失败，请检查 state.env 或重新安装"; return 1; } ;;
-        esac
+        generate_client_files || { red "生成配置文件失败"; return 1; }
     fi
     echo
-    green "==================== 分享链接 ===================="
-    [ -f "$SHARE_FILE" ] && cat "$SHARE_FILE" || yellow "  暂无 $SHARE_FILE"
+    cat "$SHARE_FILE"
     echo
-    green "================ 配置文件存放位置 ================"
+    green "==================== 配置文件存放位置 ===================="
     echo "  mihomo（三协议）          : $YAML_FILE"
     echo "  sing-box（Snell + Naive） : $SINGBOX_FILE"
     echo "  支持 mieru 的 sing-box    : $MIERU_JSON_FILE"
     echo "  分享链接汇总              : $SHARE_FILE"
     echo "  服务端配置目录            : $APP_DIR"
-    green "=================================================="
-    yellow "提示：配置文件中含密码，请勿公开分享；云厂商安全组需自行放行对应 TCP 端口。"
-    yellow "      mihomo 客户端版本过旧时，缺少 mieru/naive 支持会导致整份 YAML 校验失败，"
-    yellow "      可先注释掉对应节点；Snell 需 version 6，Naive 默认校验证书（sni）。"
+    green "=========================================================="
     echo
 }
 
@@ -962,9 +955,6 @@ enable_bbr() {
 sync_time() {
     command -v timedatectl >/dev/null 2>&1 || return 0
     timedatectl set-ntp true >/dev/null 2>&1 || true
-    sleep 1
-    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] || \
-        yellow "服务器时间未同步，mieru 等协议可能连不上"
 }
 
 install_command() {
@@ -997,11 +987,12 @@ install_all() {
     fi
     save_state
     red "安装失败：${failed[*]}"
-    red "请查看上方错误信息，修复后重新运行 my 可重试"
+    red "请查看上方红字说明，修复后重新运行 my 可重试"
     return 1
 }
 
 first_install() {
+    init_defaults
     prepare_system
     check_conflicts
     need_tty
@@ -1019,12 +1010,13 @@ update_script() {
     info "检查脚本更新"
     local tmp newver
     tmp=$(mktemp) || return 1
-    curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 "$UPDATE_URL" -o "$tmp" 2>/dev/null \
+    curl -fsSL --retry 2 --connect-timeout 8 --max-time 60 "$UPDATE_URL" -o "$tmp" 2>/dev/null \
         || { rm -f "$tmp"; red "下载新版本失败"; return 1; }
     bash -n "$tmp" 2>/dev/null || { rm -f "$tmp"; red "新版本语法检查失败"; return 1; }
     newver=$(grep -m1 '^MY_VERSION=' "$tmp" | cut -d'"' -f2)
-    if [ "$newver" = "$MY_VERSION" ]; then
-        rm -f "$tmp"; green "当前已是最新版本（$MY_VERSION）"; return 0
+    # 远端版本不高于本地时不覆盖，避免把本地修补版本“更新”成更旧的版本
+    if [ -z "$newver" ] || [ "$(printf '%s\n%s\n' "$MY_VERSION" "$newver" | sort -V | tail -n1)" = "$MY_VERSION" ]; then
+        rm -f "$tmp"; green "当前版本（$MY_VERSION）已不低于远端（${newver:-未知}），无需更新"; return 0
     fi
     cp -f "$tmp" "$CMD_PATH.new" && chmod 755 "$CMD_PATH.new" && mv -f "$CMD_PATH.new" "$CMD_PATH" \
         || { rm -f "$tmp" "$CMD_PATH.new"; red "写入 $CMD_PATH 失败"; return 1; }
@@ -1033,9 +1025,7 @@ update_script() {
 }
 
 modify_component() {
-    local target="$1"
-    local old_var="${target}_PORT"
-    local old="${!old_var:-}"
+    local target="$1" old_var="${target}_PORT" old="${!old_var:-}"
     USED_PORTS=""
     case "$target" in
         MIERU)
