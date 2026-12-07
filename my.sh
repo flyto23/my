@@ -3,7 +3,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.1.2"
+MY_VERSION="1.2.0"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -115,22 +115,11 @@ gen_psk() {
     [ "${#s}" -ge 12 ] && printf '%s' "$s" || printf 'my%s' "$(rand_str 22)"
 }
 
-json_escape() {
-    local s="$1"
-    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'
-'/\\n}"; s="${s//$''/\\r}"; s="${s//$'	'/\\t}"
-    printf '%s' "$s"
-}
-
-yaml_escape() {
-    local s="$1"
-    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'	'/\\t}"
-    printf '%s' "$s"
-}
-
-caddy_escape() {
+# 统一转义：JSON / YAML / Caddyfile 通用（用户名和密码已限制为不含换行）
+esc() {
     local s="$1"
     s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
     printf '%s' "$s"
 }
 
@@ -196,8 +185,7 @@ ask_pass() {
     local v
     while true; do
         v=$(ask "$1" "$2")
-        if [ "${#v}" -ge 6 ] && [ "${#v}" -le 128 ] && [[ "$v" != *$'
-'* && "$v" != *$''* ]]; then
+        if [ "${#v}" -ge 6 ] && [ "${#v}" -le 128 ] && [[ "$v" != *$'\n'* && "$v" != *$'\r'* ]]; then
             printf '%s' "$v"; return
         fi
         tty_red "  密码需为 6-128 位且不能包含换行"
@@ -291,11 +279,9 @@ open_port() {
     local p="$1"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
         ufw allow "$p/tcp" >/dev/null 2>&1 || true
-        FW_TYPE="ufw"
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --permanent --add-port="$p/tcp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
-        FW_TYPE="firewalld"
     fi
     [ "$p" = "80" ] && [ -d "$APP_DIR" ] && : > "$APP_DIR/.port80"
 }
@@ -315,7 +301,7 @@ STATE_VARS=(
     MIERU_PORT MIERU_USER MIERU_PASS
     SNELL_PORT SNELL_PSK SNELL_MODE SNELL_DNS SNELL_IPV6
     NAIVE_DOMAIN NAIVE_V4_DOMAIN NAIVE_V6_DOMAIN NAIVE_PORT NAIVE_USER NAIVE_PASS
-    FW_TYPE CADDY_INSTALLED SNELL_USER_CREATED
+    CADDY_INSTALLED SNELL_USER_CREATED
 )
 
 init_defaults() {
@@ -324,7 +310,6 @@ init_defaults() {
     SNELL_DNS="${SNELL_DNS:-1.1.1.1}"
     SNELL_IPV6="${SNELL_IPV6:-false}"
     NAIVE_PORT="${NAIVE_PORT:-443}"
-    FW_TYPE="${FW_TYPE:-none}"
     CADDY_INSTALLED="${CADDY_INSTALLED:-0}"
     SNELL_USER_CREATED="${SNELL_USER_CREATED:-0}"
 }
@@ -355,21 +340,14 @@ load_state() {
 # ── 安装准备与交互 ────────────────────────────────────────────────────────────
 
 apt_ensure_pkgs() {
-    local need=() pkg cmd pair
-    for pair in "curl:curl" "ca-certificates:" "unzip:unzip" "openssl:openssl" "gpg:gpg" "iproute2:ip"; do
-        pkg="${pair%%:*}"
-        cmd="${pair#*:}"
-        if [ -n "$cmd" ]; then
-            command -v "$cmd" >/dev/null 2>&1 || need+=("$pkg")
-        else
-            dpkg -s "$pkg" >/dev/null 2>&1 || need+=("$pkg")
-        fi
+    local p need=()
+    for p in curl ca-certificates unzip openssl gnupg iproute2; do
+        dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
     done
     [ "${#need[@]}" -eq 0 ] && return 0
-
-    info "安装缺失基础依赖（${need[*]}）"
+    info "安装缺失依赖（${need[*]}）"
     export DEBIAN_FRONTEND=noninteractive
-    if [ ! -d /var/lib/apt/lists ] || [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null)" ]; then
+    if [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null)" ]; then
         apt-get update -qq >/dev/null 2>&1 || true
     fi
     apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || {
@@ -377,10 +355,6 @@ apt_ensure_pkgs() {
         apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || true
     }
     command -v curl >/dev/null 2>&1 || die "curl 不可用，请检查网络"
-}
-
-prepare_system() {
-    apt_ensure_pkgs
 }
 
 check_conflicts() {
@@ -506,7 +480,7 @@ apply_mieru() {
     cat > "$cfg" <<EOF
 {
   "portBindings": [ { "port": $MIERU_PORT, "protocol": "TCP" } ],
-  "users": [ { "name": "$(json_escape "$MIERU_USER")", "password": "$(json_escape "$MIERU_PASS")" } ],
+  "users": [ { "name": "$(esc "$MIERU_USER")", "password": "$(esc "$MIERU_PASS")" } ],
   "loggingLevel": "INFO",
   "dns": { "dualStack": "USE_FIRST_IP" }
 }
@@ -613,7 +587,8 @@ install_snell() {
 }
 
 ensure_caddy_pkg() {
-    if command -v caddy >/dev/null 2>&1; then CADDY_INSTALLED="1"; return 0; fi
+    # 系统里已有 caddy 就直接用：不接管，卸载时也不动它（只有本脚本装的才记 CADDY_INSTALLED=1）
+    command -v caddy >/dev/null 2>&1 && return 0
     info "安装 Caddy"
     install -d -m 0755 /etc/apt/keyrings
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
@@ -621,7 +596,8 @@ ensure_caddy_pkg() {
     printf 'deb [signed-by=%s] https://dl.cloudsmith.io/public/caddy/stable/debian/deb any-version main\n' "$CADDY_KEYRING" > "$CADDY_LIST"
     apt-get update -qq >/dev/null 2>&1 || true
     apt-get install -y -qq --no-install-recommends caddy >/dev/null 2>&1 || { red "Caddy 安装失败"; return 1; }
-    command -v caddy >/dev/null 2>&1 && CADDY_INSTALLED="1"
+    command -v caddy >/dev/null 2>&1 || { red "Caddy 安装后仍找不到命令"; return 1; }
+    CADDY_INSTALLED="1"
 }
 
 ensure_naive_binary() {
@@ -652,7 +628,7 @@ apply_naive() {
 
 $hosts {
   forward_proxy {
-    basic_auth "$(caddy_escape "$NAIVE_USER")" "$(caddy_escape "$NAIVE_PASS")"
+    basic_auth "$(esc "$NAIVE_USER")" "$(esc "$NAIVE_PASS")"
     hide_ip
     hide_via
     probe_resistance
@@ -721,11 +697,11 @@ mihomo_emit() {
             cat <<EOF
   - name: "$tag"
     type: mieru
-    server: "$(yaml_escape "$host")"
+    server: "$(esc "$host")"
     port: $MIERU_PORT
     transport: TCP
-    username: "$(yaml_escape "$MIERU_USER")"
-    password: "$(yaml_escape "$MIERU_PASS")"
+    username: "$(esc "$MIERU_USER")"
+    password: "$(esc "$MIERU_PASS")"
     multiplexing: MULTIPLEXING_LOW
 EOF
             ;;
@@ -733,11 +709,11 @@ EOF
             cat <<EOF
   - name: "$tag"
     type: snell
-    server: "$(yaml_escape "$host")"
+    server: "$(esc "$host")"
     port: $SNELL_PORT
-    psk: "$(yaml_escape "$SNELL_PSK")"
+    psk: "$(esc "$SNELL_PSK")"
     version: 6
-    mode: $(yaml_escape "$SNELL_MODE")
+    mode: $(esc "$SNELL_MODE")
     udp: true
 EOF
             ;;
@@ -745,11 +721,11 @@ EOF
             cat <<EOF
   - name: "$tag"
     type: naive
-    server: "$(yaml_escape "$host")"
+    server: "$(esc "$host")"
     port: $NAIVE_PORT
-    username: "$(yaml_escape "$NAIVE_USER")"
-    password: "$(yaml_escape "$NAIVE_PASS")"
-    sni: "$(yaml_escape "$host")"
+    username: "$(esc "$NAIVE_USER")"
+    password: "$(esc "$NAIVE_PASS")"
+    sni: "$(esc "$host")"
     udp: true
 EOF
             ;;
@@ -802,11 +778,11 @@ singbox_emit() {
     {
       "type": "mieru",
       "tag": "$tag",
-      "server": "$(json_escape "$host")",
+      "server": "$(esc "$host")",
       "server_port": $MIERU_PORT,
       "transport": "TCP",
-      "username": "$(json_escape "$MIERU_USER")",
-      "password": "$(json_escape "$MIERU_PASS")",
+      "username": "$(esc "$MIERU_USER")",
+      "password": "$(esc "$MIERU_PASS")",
       "multiplexing": "MULTIPLEXING_LOW"
     }
 EOF
@@ -817,11 +793,11 @@ EOF
     {
       "type": "snell",
       "tag": "$tag",
-      "server": "$(json_escape "$host")",
+      "server": "$(esc "$host")",
       "server_port": $SNELL_PORT,
-      "psk": "$(json_escape "$SNELL_PSK")",
+      "psk": "$(esc "$SNELL_PSK")",
       "version": 6,
-      "mode": "$(json_escape "$SNELL_MODE")"
+      "mode": "$(esc "$SNELL_MODE")"
     }
 EOF
 )")
@@ -831,11 +807,11 @@ EOF
     {
       "type": "naive",
       "tag": "$tag",
-      "server": "$(json_escape "$host")",
+      "server": "$(esc "$host")",
       "server_port": $NAIVE_PORT,
-      "username": "$(json_escape "$NAIVE_USER")",
-      "password": "$(json_escape "$NAIVE_PASS")",
-      "tls": { "enabled": true, "server_name": "$(json_escape "$host")" }
+      "username": "$(esc "$NAIVE_USER")",
+      "password": "$(esc "$NAIVE_PASS")",
+      "tls": { "enabled": true, "server_name": "$(esc "$host")" }
     }
 EOF
 )")
@@ -903,7 +879,9 @@ share_stack_block() {
     echo "$stack"
     echo "mierus://$mu:$mp@$bracket_host?profile=my-mieru-$tag_s&port=$MIERU_PORT&protocol=TCP&multiplexing=MULTIPLEXING_LOW#my-mieru-$tag_s"
     echo "snell://$sp@$bracket_host:$SNELL_PORT?version=6&mode=$sm#my-snell-$tag_s"
-    echo "naive://$nu:$np@$ndom:$NAIVE_PORT?sni=$ndom#$lbl"
+    # naive 的分享链接必须是 naive+https://（Throne / NekoBox / Hiddify 只认这个 scheme，
+    # 写成 naive:// 会被判为“不支持的链接类型”直接跳过，所以这里不能再用 naive://）
+    echo "naive+https://$nu:$np@$ndom:$NAIVE_PORT?sni=$ndom#$lbl"
 }
 
 build_share() {
@@ -923,12 +901,9 @@ generate_client_files() {
 }
 
 show_info() {
-    local f missing=""
-    for f in "$SHARE_FILE" "$YAML_FILE" "$SINGBOX_FILE" "$MIERU_JSON_FILE"; do
-        [ -f "$f" ] || missing="1"
-    done
-    if [ -n "$missing" ]; then
-        generate_client_files || { red "生成配置文件失败"; return 1; }
+    if [ ! -f "$SHARE_FILE" ]; then
+        yellow "尚未生成客户端配置，请选择 4 重新生成"
+        return 1
     fi
     echo
     cat "$SHARE_FILE"
@@ -979,7 +954,7 @@ install_all() {
         sync_time
         INSTALL_DONE=1
         save_state
-        generate_client_files
+        generate_client_files || yellow "客户端配置生成失败，可稍后用菜单 4 重试"
         install_command || yellow "创建 my 命令失败"
         green "全部安装完成"
         show_info
@@ -993,14 +968,14 @@ install_all() {
 
 first_install() {
     init_defaults
-    prepare_system
+    apt_ensure_pkgs
     check_conflicts
     need_tty
     detect_ips
     echo
     USED_PORTS=""
     prompt_mieru; prompt_snell; prompt_naive
-    CADDY_INSTALLED="0"; SNELL_USER_CREATED="0"; FW_TYPE="none"; INSTALL_DONE="0"
+    CADDY_INSTALLED="0"; SNELL_USER_CREATED="0"; INSTALL_DONE="0"
     save_state
     install_command >/dev/null 2>&1 || true
     install_all
@@ -1077,59 +1052,136 @@ modify_menu() {
     done
 }
 
-purge_self() {
-    local p self
+
+# ── 卸载 ─────────────────────────────────────────────────────────────────────
+
+stop_service() {
+    systemctl stop "$1" >/dev/null 2>&1 || true
+    systemctl disable "$1" >/dev/null 2>&1 || true
+    systemctl reset-failed "$1" >/dev/null 2>&1 || true
+}
+
+purge_pkgs() {
+    local p list=()
+    for p in "$@"; do
+        dpkg -s "$p" >/dev/null 2>&1 && list+=("$p")
+    done
+    [ "${#list[@]}" -eq 0 ] && return 0
+    apt-get purge -y "${list[@]}" >/dev/null 2>&1 \
+        || dpkg -P --force-all "${list[@]}" >/dev/null 2>&1 || true
+}
+
+remove_self() {
+    local self p
     self=$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-$0}")
-    for p in "$self" "$CMD_PATH" "$PWD/my.sh" "${HOME:-/root}/my.sh" /root/my.sh /tmp/my.sh; do
+    for p in "$self" "$CMD_PATH" "$CMD_PATH.new" "$CMD_PATH.backup" "$PWD/my.sh" /root/my.sh /tmp/my.sh; do
         [ -n "$p" ] || continue
-        case "$p" in /bin/bash|/usr/bin/bash|/bin/sh|/usr/bin/sh|/dev/*|/proc/*) continue ;; esac
-        rm -f "$p" "$p.backup" "$p.new" 2>/dev/null || true
+        case "$p" in /bin/*|/usr/bin/bash|/usr/bin/sh|/dev/*|/proc/*|/) continue ;; esac
+        rm -f "$p" 2>/dev/null || true
     done
 }
 
 uninstall_all() {
-    load_state 2>/dev/null || true
     echo
-    yellow "将卸载 my 安装的全部服务、配置、防火墙端口及脚本自身。"
+    yellow "将彻底卸载 my 安装的全部内容："
+    echo "  · 服务与进程：mita / snell / caddy"
+    echo "  · 软件包：mita、caddy（含误装的 mieru 客户端）"
+    echo "  · 文件：$APP_DIR、$SNELL_BIN、$SNELL_UNIT、$BBR_FILE、Caddy 配置与数据、Caddy apt 源"
+    echo "  · 防火墙放行：mieru / Snell / Naive 端口与 80"
+    echo "  · 用户与用户组：snell / caddy / mita"
+    echo "  · 脚本自身：$CMD_PATH 和当前 my.sh"
     local c
     c=$(read_tty "确认卸载？输入 y 确认 [y/N]: ")
     case "$c" in y|Y|yes|YES) ;; *) yellow "已取消"; return 0 ;; esac
 
-    info "停止服务与关闭端口"
-    systemctl stop snell caddy >/dev/null 2>&1 || true
-    systemctl disable snell caddy >/dev/null 2>&1 || true
-    if command -v mita >/dev/null 2>&1; then
-        mita stop >/dev/null 2>&1 || true
-        systemctl stop mita >/dev/null 2>&1 || true
-        systemctl disable mita >/dev/null 2>&1 || true
+    # state.env 可能已被删除：能读到就复用端口/标记，读不到也照样清干净
+    load_state 2>/dev/null || true
+    local purge_caddy=0 u p left=()
+    if [ "${CADDY_INSTALLED:-0}" = "1" ] || [ -L "$CADDY_FILE" ]; then
+        purge_caddy=1
     fi
+
+    info "1/6 停止服务与进程"
+    command -v mita >/dev/null 2>&1 && mita stop >/dev/null 2>&1
+    stop_service mita
+    stop_service snell
+    stop_service caddy
+    pkill -x snell-server >/dev/null 2>&1 || true
+    [ "$purge_caddy" = "1" ] && pkill -x caddy >/dev/null 2>&1
+
+    info "2/6 关闭防火墙放行"
     close_port "${MIERU_PORT:-}"
     close_port "${SNELL_PORT:-}"
     close_port "${NAIVE_PORT:-}"
     [ -f "$APP_DIR/.port80" ] && close_port 80
 
-    info "卸载软件包与清理文件"
-    dpkg -P mita mieru >/dev/null 2>&1 || apt-get purge -y mita mieru >/dev/null 2>&1 || true
-    [ "${CADDY_INSTALLED:-0}" = "1" ] && dpkg -s caddy >/dev/null 2>&1 && { apt-get purge -y caddy >/dev/null 2>&1 || true; }
-    rm -f "$CADDY_LIST" "$CADDY_KEYRING" /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    info "3/6 卸载软件包"
+    purge_pkgs mita mieru
+    [ "$purge_caddy" = "1" ] && purge_pkgs caddy
+
+    info "4/6 删除文件与配置"
+    rm -f "$SNELL_UNIT" /etc/systemd/system/multi-user.target.wants/snell.service
+    rm -rf /etc/systemd/system/snell.service.d
+    rm -f "$SNELL_BIN"
+    if [ "$purge_caddy" = "1" ]; then
+        rm -rf /etc/caddy /var/lib/caddy /var/log/caddy /root/.local/share/caddy /root/.config/caddy
+        rm -f /usr/bin/caddy /usr/local/bin/caddy
+    fi
+    # 只删本脚本加的那条 Caddy 源
+    if [ -f "$CADDY_LIST" ] && grep -q 'caddy-stable-archive-keyring' "$CADDY_LIST" 2>/dev/null; then
+        rm -f "$CADDY_LIST"
+    fi
+    rm -f "$CADDY_KEYRING" /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    rm -f /var/lib/apt/lists/*caddy* 2>/dev/null
+    rm -rf /etc/mita /var/lib/mita /var/run/mita /var/log/mita
+    rm -rf "$APP_DIR"
+    rm -f "$BBR_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
-    rm -f "$SNELL_UNIT" /etc/systemd/system/multi-user.target.wants/snell.service "$SNELL_BIN" "$CADDY_FILE" "$BBR_FILE"
-    rm -rf "$APP_DIR" /etc/caddy /var/lib/caddy /var/lib/mita /var/log/mita
-    systemctl reset-failed snell caddy mita >/dev/null 2>&1 || true
 
-    if [ "${SNELL_USER_CREATED:-0}" = "1" ] && getent passwd "$SNELL_USER" >/dev/null 2>&1; then
-        pkill -u "$SNELL_USER" 2>/dev/null || true
-        userdel "$SNELL_USER" >/dev/null 2>&1 || true
-        groupdel "$SNELL_USER" >/dev/null 2>&1 || true
-    fi
-    if [ "${CADDY_INSTALLED:-0}" = "1" ]; then
-        userdel caddy >/dev/null 2>&1 || true
-        groupdel caddy >/dev/null 2>&1 || true
+    info "5/6 删除用户与用户组"
+    for u in snell mita; do
+        if getent passwd "$u" >/dev/null 2>&1; then
+            pkill -u "$u" >/dev/null 2>&1 || true
+            userdel "$u" >/dev/null 2>&1 || true
+        fi
+        getent group "$u" >/dev/null 2>&1 && groupdel "$u" >/dev/null 2>&1 || true
+    done
+    if [ "$purge_caddy" = "1" ]; then
+        getent passwd caddy >/dev/null 2>&1 && userdel caddy >/dev/null 2>&1 || true
+        getent group caddy >/dev/null 2>&1 && groupdel caddy >/dev/null 2>&1 || true
     fi
 
-    purge_self
-    green "卸载完成"
+    info "6/6 删除脚本自身"
+    remove_self
+    hash -r 2>/dev/null || true
+
+    # 收尾检查：还有没有漏网的
+    for p in "$APP_DIR" "$SNELL_BIN" "$SNELL_UNIT" "$BBR_FILE" "$CMD_PATH"; do
+        if [ -e "$p" ] || [ -L "$p" ]; then left+=("$p"); fi
+    done
+    for u in mita mieru caddy snell-server; do
+        command -v "$u" >/dev/null 2>&1 && left+=("命令 $u 仍在")
+    done
+    for p in "${MIERU_PORT:-}" "${SNELL_PORT:-}" "${NAIVE_PORT:-}"; do
+        [ -n "$p" ] || continue
+        port_in_use "$p" && left+=("端口 $p 仍被监听")
+    done
+
+    echo
+    if [ "${#left[@]}" -eq 0 ]; then
+        green "卸载完成，已无残留"
+    else
+        yellow "卸载完成，但以下内容仍在，需手动处理："
+        printf '  - %s\n' "${left[@]}"
+    fi
     exit 0
+}
+
+# 脚本升级后分享链接/客户端配置文件不会自动重写，用这个入口按现有 state.env 重新生成
+regenerate_outputs() {
+    generate_client_files || { red "生成失败：请确认 $STATE_FILE 存在且可读"; return 1; }
+    green "已按现有配置重新生成客户端文件"
+    show_info
 }
 
 main_menu() {
@@ -1140,7 +1192,8 @@ main_menu() {
         echo "  1. 更新脚本"
         echo "  2. 配置信息"
         echo "  3. 修改配置"
-        echo "  4. 卸载脚本"
+        echo "  4. 重新生成客户端配置"
+        echo "  88. 卸载脚本"
         echo "  0. 退出脚本"
         cyan "========================================================"
         c=$(read_tty "请选择: ")
@@ -1148,9 +1201,10 @@ main_menu() {
             1) update_script; pause ;;
             2) show_info; pause ;;
             3) modify_menu ;;
-            4) uninstall_all ;;
+            4) regenerate_outputs; pause ;;
+            88) uninstall_all ;;
             0|"") green "再见"; exit 0 ;;
-            *) red "请输入 0-4" ;;
+            *) red "请输入 0-4、88" ;;
         esac
     done
 }
@@ -1160,7 +1214,7 @@ main() {
     if [ -f "$STATE_FILE" ]; then
         load_state
         if [ "${INSTALL_DONE:-0}" != "1" ]; then
-            prepare_system
+            apt_ensure_pkgs
             install_all || true
         fi
         main_menu
