@@ -82,7 +82,7 @@ my
 | `/etc/my/Caddyfile` | NaiveProxy 服务端配置 |
 | `/etc/my/www/` | NaiveProxy 伪装网页 |
 
-第三方程序本身的位置：`mita` 由系统包管理，`snell-server` 在 `/usr/local/bin`，`caddy` 在 `/usr/bin`。它们的运行配置和本脚本生成的配置都集中在 `/etc/my`。
+第三方程序本身的位置：`mita` 由系统包管理，`snell-server` 在 `/usr/local/bin`，`caddy` 在 `/usr/bin`。本脚本生成的统一配置都在 `/etc/my`；mita 自己的服务端配置由 mita 自己管理（默认在 `/etc/mita`），脚本通过 `mita replace config` 写入，无需手工维护。
 
 ## 卸载
 
