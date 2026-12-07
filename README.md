@@ -8,7 +8,7 @@
 
 - 一次安装 mieru（mita）、Snell v6、NaiveProxy（Caddy）
 - 安装时依次询问三种协议的端口、账号、密码等参数，全部可自定义
-- 三种协议的节点合并在同一个 mihomo YAML 里，另外生成一份 sing-box JSON（Snell + NaiveProxy）
+- 三种协议的节点合并在同一个 mihomo YAML 里，另外分别生成 sing-box JSON 和 mieru 专用 JSON
 - 只有一个快捷命令：`my`
 - 统一的配置目录：`/etc/my`
 - 安装结束只显示分享链接和配置文件位置，不打印密码明细、不显示二维码
@@ -57,17 +57,30 @@ my
 
 ## 三种协议能放在同一个配置文件里吗？
 
-可以。mihomo（Clash Meta）支持在同一个文件里放多种协议，`proxies` 列表里可以同时有 mieru、Snell、NaiveProxy。本脚本会生成：
+可以。mihomo（Clash Meta）支持在同一个文件里放多种协议，`proxies` 列表里可以同时有 mieru、Snell、NaiveProxy。本脚本会生成三份客户端配置：
 
-| 文件 | 内容 |
-|------|------|
-| `/etc/my/client.yaml` | mihomo / Clash Meta 配置，包含 mieru、Snell、NaiveProxy 全部节点 |
-| `/etc/my/client.json` | sing-box 配置，包含 Snell、NaiveProxy 节点 |
-| `/etc/my/share.txt` | 所有分享链接（`mierus://`、`snell://`、`naive://`、`naive+https://`） |
+| 文件 | 内容 | 适用客户端 |
+|------|------|------------|
+| `/etc/my/client.yaml` | mihomo / Clash Meta，包含 mieru、Snell、NaiveProxy 全部节点 | mihomo、Clash Meta、支持 Clash 配置的客户端 |
+| `/etc/my/sing-box.json` | sing-box，包含 Snell、NaiveProxy 节点 | sing-box 1.14+ 主线 |
+| `/etc/my/mieru.json` | sing-box 格式，仅包含 mieru 节点 | Hiddify、mbox 等支持 mieru 出站的 sing-box 分支 |
+| `/etc/my/share.txt` | 所有分享链接（`mierus://`、`snell://`、`naive://`、`naive+https://`） | 任意 |
 
-说明：sing-box 主线目前没有 mieru 出站，所以 JSON 里不放 mieru 节点，以免整个配置无法加载；mieru 请用 `client.yaml` 或 `share.txt` 里的链接。支持 mieru 的客户端（如 Hiddify）也可以直接导入 `client.yaml`。
+说明：
 
-客户端按需导入 YAML 或 JSON 即可，不需要分别维护三份配置。
+- sing-box 主线目前没有 mieru 出站，所以 `sing-box.json` 里不放 mieru，避免整份配置无法加载。
+- mieru 单独放在 `mieru.json`，给支持 mieru 的 sing-box 分支使用；也可以直接用 `client.yaml` 或分享链接。
+- 三份文件互不依赖，按客户端能力选一份导入即可。
+
+### mihomo YAML 混放注意事项
+
+多协议混放在一个 YAML 里时，只要有一个节点的 `type` 或字段不被客户端识别，整份配置就可能校验失败。建议逐项确认：
+
+- **mieru**：`transport` 用 `TCP`，`multiplexing` 建议 `MULTIPLEXING_LOW`；客户端需支持 `type: mieru`。
+- **Snell**：必须 `version: 6`，`mode` 与服务端一致（`default` / `unshaped` / `unsafe-raw`）；`udp: true` 需要客户端支持 Snell v6 的 UDP。
+- **NaiveProxy**：`sni` 填对应域名，默认校验证书；只有使用自签证书时才考虑加 `skip-cert-verify: true`，正常 Let's Encrypt 证书不要开。
+- **UDP**：`udp: true` 只是允许 UDP 转发，实际是否可用取决于协议和服务端；不支持时客户端会自动回退 TCP。
+- 客户端版本较旧、缺少某个协议支持时，先注释掉对应节点再导入，避免一个节点拖垮整份配置。
 
 ## 文件位置
 
@@ -75,8 +88,9 @@ my
 |------|------|
 | `/usr/local/bin/my` | 管理命令 |
 | `/etc/my/state.env` | 服务端参数（600 权限） |
-| `/etc/my/client.yaml` | 统一 mihomo 客户端配置 |
-| `/etc/my/client.json` | 统一 sing-box 客户端配置 |
+| `/etc/my/client.yaml` | mihomo 客户端配置（三协议） |
+| `/etc/my/sing-box.json` | sing-box 客户端配置（Snell + NaiveProxy） |
+| `/etc/my/mieru.json` | mieru 专用 sing-box 配置（需支持 mieru 的分支） |
 | `/etc/my/share.txt` | 分享链接汇总 |
 | `/etc/my/snell.conf` | Snell 服务端配置 |
 | `/etc/my/Caddyfile` | NaiveProxy 服务端配置 |

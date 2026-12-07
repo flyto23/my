@@ -6,12 +6,14 @@
 
 set -uo pipefail
 
-MY_VERSION="1.0.1"
+MY_VERSION="1.0.2"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
 YAML_FILE="$APP_DIR/client.yaml"
-JSON_FILE="$APP_DIR/client.json"
+SINGBOX_FILE="$APP_DIR/sing-box.json"
+MIERU_JSON_FILE="$APP_DIR/mieru.json"
+LEGACY_JSON_FILE="$APP_DIR/client.json"
 SHARE_FILE="$APP_DIR/share.txt"
 SNELL_CONF="$APP_DIR/snell.conf"
 CADDYFILE="$APP_DIR/Caddyfile"
@@ -798,6 +800,8 @@ build_mihomo() {
     {
         echo "# mihomo / Clash Meta 配置 —— 由 my 生成"
         echo "# 本文件包含 mieru、Snell、NaiveProxy 三种协议的节点"
+        echo "# 兼容性：客户端需支持 mieru / naive；不支持时请注释掉对应节点，否则整份 YAML 校验会失败。"
+        echo "# Snell 需客户端支持 version 6；NaiveProxy 默认校验证书（sni），仅自签证书才考虑 skip-cert-verify。"
         echo "mixed-port: 7890"
         echo "allow-lan: false"
         echo "mode: rule"
@@ -920,13 +924,52 @@ join_json() {
 }
 
 build_singbox() {
-    # 注意：sing-box 主线目前不支持 mieru 出站，JSON 里只放 Snell 与 NaiveProxy。
-    # mieru 节点在 client.yaml（mihomo）和 share.txt 里都有。
+    # main：sing-box 主线可用的 Snell + NaiveProxy 配置
+    # mieru：sing-box 主线不支持 mieru，单独生成给 Hiddify / mbox 等支持 mieru 的分支使用
+    local mode="${1:-main}"
     local -a outs=() tags=()
     local first="direct"
+    local outfile="$SINGBOX_FILE"
 
-    if [ -n "$SERVER_IP4" ]; then
-        outs+=("$(cat <<EOF
+    if [ "$mode" = "mieru" ]; then
+        outfile="$MIERU_JSON_FILE"
+        if [ -n "$SERVER_IP4" ]; then
+            outs+=("$(cat <<EOF
+    {
+      "type": "mieru",
+      "tag": "my-mieru-v4",
+      "server": "$(json_escape "$SERVER_IP4")",
+      "server_port": $MIERU_PORT,
+      "transport": "TCP",
+      "username": "$(json_escape "$MIERU_USER")",
+      "password": "$(json_escape "$MIERU_PASS")",
+      "multiplexing": "MULTIPLEXING_LOW"
+    }
+EOF
+)")
+            tags+=("\"my-mieru-v4\"")
+            [ "$first" = "direct" ] && first="my-mieru-v4"
+        fi
+        if [ -n "$SERVER_IP6" ]; then
+            outs+=("$(cat <<EOF
+    {
+      "type": "mieru",
+      "tag": "my-mieru-v6",
+      "server": "$(json_escape "$SERVER_IP6")",
+      "server_port": $MIERU_PORT,
+      "transport": "TCP",
+      "username": "$(json_escape "$MIERU_USER")",
+      "password": "$(json_escape "$MIERU_PASS")",
+      "multiplexing": "MULTIPLEXING_LOW"
+    }
+EOF
+)")
+            tags+=("\"my-mieru-v6\"")
+            [ "$first" = "direct" ] && first="my-mieru-v6"
+        fi
+    else
+        if [ -n "$SERVER_IP4" ]; then
+            outs+=("$(cat <<EOF
     {
       "type": "snell",
       "tag": "my-snell-v4",
@@ -938,11 +981,11 @@ build_singbox() {
     }
 EOF
 )")
-        tags+=("\"my-snell-v4\"")
-        [ "$first" = "direct" ] && first="my-snell-v4"
-    fi
-    if [ -n "$SERVER_IP6" ]; then
-        outs+=("$(cat <<EOF
+            tags+=("\"my-snell-v4\"")
+            [ "$first" = "direct" ] && first="my-snell-v4"
+        fi
+        if [ -n "$SERVER_IP6" ]; then
+            outs+=("$(cat <<EOF
     {
       "type": "snell",
       "tag": "my-snell-v6",
@@ -954,11 +997,11 @@ EOF
     }
 EOF
 )")
-        tags+=("\"my-snell-v6\"")
-        [ "$first" = "direct" ] && first="my-snell-v6"
-    fi
-    if [ -n "$SERVER_IP4" ]; then
-        outs+=("$(cat <<EOF
+            tags+=("\"my-snell-v6\"")
+            [ "$first" = "direct" ] && first="my-snell-v6"
+        fi
+        if [ -n "$SERVER_IP4" ]; then
+            outs+=("$(cat <<EOF
     {
       "type": "naive",
       "tag": "my-naive-v4",
@@ -970,11 +1013,11 @@ EOF
     }
 EOF
 )")
-        tags+=("\"my-naive-v4\"")
-        [ "$first" = "direct" ] && first="my-naive-v4"
-    fi
-    if [ -n "$SERVER_IP6" ]; then
-        outs+=("$(cat <<EOF
+            tags+=("\"my-naive-v4\"")
+            [ "$first" = "direct" ] && first="my-naive-v4"
+        fi
+        if [ -n "$SERVER_IP6" ]; then
+            outs+=("$(cat <<EOF
     {
       "type": "naive",
       "tag": "my-naive-v6",
@@ -986,11 +1029,12 @@ EOF
     }
 EOF
 )")
-        tags+=("\"my-naive-v6\"")
-        [ "$first" = "direct" ] && first="my-naive-v6"
+            tags+=("\"my-naive-v6\"")
+            [ "$first" = "direct" ] && first="my-naive-v6"
+        fi
     fi
 
-    cat > "$JSON_FILE" <<EOF
+    cat > "$outfile" <<EOF
 {
   "log": { "level": "info", "timestamp": true },
   "dns": {
@@ -1025,13 +1069,13 @@ $(join_json "${outs[@]}"),
   }
 }
 EOF
-    chmod 600 "$JSON_FILE"
+    chmod 600 "$outfile"
     if command -v jq >/dev/null 2>&1; then
-        if jq . "$JSON_FILE" > "$JSON_FILE.tmp" 2>/dev/null; then
-            chmod 600 "$JSON_FILE.tmp"
-            mv -f "$JSON_FILE.tmp" "$JSON_FILE"
+        if jq . "$outfile" > "$outfile.tmp" 2>/dev/null; then
+            chmod 600 "$outfile.tmp"
+            mv -f "$outfile.tmp" "$outfile"
         else
-            rm -f "$JSON_FILE.tmp"
+            rm -f "$outfile.tmp"
         fi
     fi
 }
@@ -1081,7 +1125,9 @@ build_share() {
 generate_client_files() {
     load_state || return 1
     build_mihomo
-    build_singbox
+    build_singbox main
+    build_singbox mieru
+    rm -f "$LEGACY_JSON_FILE"
     build_share
 }
 
@@ -1092,13 +1138,15 @@ show_info() {
     cat "$SHARE_FILE"
     echo
     green "================ 配置文件存放位置 ================"
-    echo "  mihomo / Clash Meta YAML : $YAML_FILE"
-    echo "  sing-box JSON            : $JSON_FILE"
-    echo "  分享链接汇总             : $SHARE_FILE"
-    echo "  服务端配置目录           : $APP_DIR"
+    echo "  mihomo（三协议）          : $YAML_FILE"
+    echo "  sing-box（Snell + Naive） : $SINGBOX_FILE"
+    echo "  支持 mieru 的 sing-box    : $MIERU_JSON_FILE"
+    echo "  分享链接汇总              : $SHARE_FILE"
+    echo "  服务端配置目录            : $APP_DIR"
     green "=================================================="
     yellow "提示：配置文件中含密码，请勿公开分享；云厂商安全组需自行放行对应 TCP 端口。"
-    yellow "      sing-box 主线不支持 mieru，JSON 仅含 Snell / NaiveProxy；mieru 用 YAML 或分享链接。"
+    yellow "      mihomo 客户端版本过旧时，缺少 mieru/naive 支持会导致整份 YAML 校验失败，"
+    yellow "      可先注释掉对应节点；Snell 需 version 6，Naive 默认校验证书（sni）。"
     echo
 }
 
@@ -1400,6 +1448,7 @@ main() {
             prepare_system
             install_all || true
         fi
+        generate_client_files >/dev/null 2>&1 || true
         main_menu
     else
         first_install
