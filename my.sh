@@ -6,7 +6,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.0.0"
+MY_VERSION="1.0.1"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -193,7 +193,6 @@ ask_port() {
             red "  端口 $p 已被占用，请换一个"
             continue
         fi
-        USED_PORTS="${USED_PORTS:-} $p"
         printf '%s' "$p"
         return
     done
@@ -249,6 +248,24 @@ ask_domain() {
             return
         fi
         red "  请输入有效域名，例如 example.com"
+    done
+}
+
+valid_ip() {
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ && "$1" != *" "* ]] && return 0
+    [[ "$1" == *:*:* ]] && return 0
+    return 1
+}
+
+ask_dns() {
+    local label="$1" def="$2" v
+    while true; do
+        v=$(ask "$label" "$def")
+        if valid_ip "$v"; then
+            printf '%s' "$v"
+            return
+        fi
+        red "  请输入有效的 DNS IP，例如 1.1.1.1 或 2606:4700:4700::1111"
     done
 }
 
@@ -321,6 +338,9 @@ open_port() {
         firewall-cmd --reload >/dev/null 2>&1 || true
         FW_TYPE="firewalld"
         echo "  firewalld 已放行 TCP $p"
+    fi
+    if [ "$p" = "80" ] && [ -d "$APP_DIR" ]; then
+        : > "$APP_DIR/.port80" 2>/dev/null || true
     fi
 }
 
@@ -427,6 +447,7 @@ detect_ips() {
 prompt_mieru() {
     cyan "1/3 配置 mieru"
     MIERU_PORT=$(ask_port "  mieru 端口" "${MIERU_PORT:-$(pick_port)}" "${MIERU_PORT:-}")
+    USED_PORTS="${USED_PORTS:-} $MIERU_PORT"
     MIERU_USER=$(ask_user "  mieru 用户名" "${MIERU_USER:-u$(rand_str 7)}")
     MIERU_PASS=$(ask_pass "  mieru 密码" "${MIERU_PASS:-$(rand_str 24)}")
     echo
@@ -450,9 +471,10 @@ choose_snell_mode() {
 prompt_snell() {
     cyan "2/3 配置 Snell"
     SNELL_PORT=$(ask_port "  Snell 端口" "${SNELL_PORT:-$(pick_port)}" "${SNELL_PORT:-}")
+    USED_PORTS="${USED_PORTS:-} $SNELL_PORT"
     SNELL_PSK=$(ask_psk "  Snell PSK" "${SNELL_PSK:-$(gen_psk)}")
     SNELL_MODE=$(choose_snell_mode "$SNELL_MODE")
-    SNELL_DNS=$(ask "  Snell DNS" "${SNELL_DNS:-$(default_dns)}")
+    SNELL_DNS=$(ask_dns "  Snell DNS" "${SNELL_DNS:-$(default_dns)}")
     if [ -n "$SERVER_IP6" ] || [ -f /proc/net/if_inet6 ]; then SNELL_IPV6="true"; else SNELL_IPV6="false"; fi
     echo
 }
@@ -466,6 +488,7 @@ prompt_naive() {
     local def="${NAIVE_PORT:-443}"
     if [ -z "${NAIVE_PORT:-}" ] && port_in_use "$def"; then def=$(pick_port); fi
     NAIVE_PORT=$(ask_port "  Naive 端口" "$def" "${NAIVE_PORT:-}")
+    USED_PORTS="${USED_PORTS:-} $NAIVE_PORT"
     NAIVE_USER=$(ask_user "  Naive 用户名" "${NAIVE_USER:-$(rand_str 12)}")
     NAIVE_PASS=$(ask_pass "  Naive 密码" "${NAIVE_PASS:-$(rand_str 24)}")
     echo
@@ -475,14 +498,27 @@ prompt_naive() {
 
 ensure_mita() {
     command -v mita >/dev/null 2>&1 && return 0
-    local ver arch file url tmp
-    ver=$(latest_mieru_version)
+    local ver arch file url tmp cand v
     arch=$(detect_arch)
-    file="mita_${ver}_${arch}.deb"
-    url="https://github.com/enfein/mieru/releases/download/v${ver}/${file}"
-    info "下载 mita v$ver"
     tmp=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$tmp/$file" "$url" || { rm -rf "$tmp"; red "下载 mita 失败"; return 1; }
+    for v in "$(latest_mieru_version)" "$MIERU_FALLBACK"; do
+        ver="$v"
+        file=""
+        for cand in "mieru_${ver}_${arch}.deb" "mita_${ver}_${arch}.deb"; do
+            url="https://github.com/enfein/mieru/releases/download/v${ver}/${cand}"
+            if curl -fsSL --retry 3 -o "$tmp/$cand" "$url"; then
+                file="$cand"
+                break
+            fi
+        done
+        [ -n "$file" ] && break
+    done
+    if [ -z "$file" ]; then
+        rm -rf "$tmp"
+        red "下载 mita 失败"
+        return 1
+    fi
+    info "下载 mita v$ver"
     if curl -fsSL --retry 3 -o "$tmp/$file.sha256.txt" "$url.sha256.txt" 2>/dev/null; then
         (cd "$tmp" && sha256sum -c "$file.sha256.txt" >/dev/null) || { rm -rf "$tmp"; red "mita 校验失败"; return 1; }
     fi
@@ -1280,7 +1316,7 @@ uninstall_all() {
     [ -n "${MIERU_PORT:-}" ] && close_port "$MIERU_PORT"
     [ -n "${SNELL_PORT:-}" ] && close_port "$SNELL_PORT"
     [ -n "${NAIVE_PORT:-}" ] && close_port "$NAIVE_PORT"
-    close_port 80
+    [ -f "$APP_DIR/.port80" ] && close_port 80
 
     info "卸载软件包"
     if command -v mita >/dev/null 2>&1 || dpkg -s mita >/dev/null 2>&1; then

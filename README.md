@@ -8,7 +8,7 @@
 
 - 一次安装 mieru（mita）、Snell v6、NaiveProxy（Caddy）
 - 安装时依次询问三种协议的端口、账号、密码等参数，全部可自定义
-- 三种协议的节点写在**同一个** mihomo YAML 和**同一个** sing-box JSON 里
+- 三种协议的节点合并在同一个 mihomo YAML 里，另外生成一份 sing-box JSON（Snell + NaiveProxy）
 - 只有一个快捷命令：`my`
 - 统一的配置目录：`/etc/my`
 - 安装结束只显示分享链接和配置文件位置，不打印密码明细、不显示二维码
