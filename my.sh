@@ -3,7 +3,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.2.5"
+MY_VERSION="1.2.6"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -1125,13 +1125,23 @@ stop_service() {
 }
 
 purge_pkgs() {
-    local p list=()
+    local p list=() left=()
     for p in "$@"; do
         dpkg -s "$p" >/dev/null 2>&1 && list+=("$p")
     done
     [ "${#list[@]}" -eq 0 ] && return 0
-    apt-get purge -y "${list[@]}" >/dev/null 2>&1 \
-        || dpkg -P --force-all "${list[@]}" >/dev/null 2>&1 || true
+    apt-get purge -y "${list[@]}" >/dev/null 2>&1 || true
+    # 还登记着就逐包硬删一次（忽略依赖与脚本报错），删完再核对
+    for p in "${list[@]}"; do
+        if dpkg -s "$p" >/dev/null 2>&1; then
+            dpkg -P --force-all "$p" >/dev/null 2>&1 || true
+        fi
+        dpkg -s "$p" >/dev/null 2>&1 && left+=("$p")
+    done
+    if [ "${#left[@]}" -gt 0 ]; then
+        red "  软件包没卸掉：${left[*]}（可手动执行 apt-get purge -y ${left[*]}）"
+        return 1
+    fi
 }
 
 remove_self() {
@@ -1181,6 +1191,16 @@ uninstall_all() {
     info "3/6 卸载软件包"
     purge_pkgs mita mieru
     [ "$purge_caddy" = "1" ] && purge_pkgs caddy
+    # 包卸掉了、二进制却还在（包状态异常或有人手工装过）时兜底
+    local b
+    for b in /usr/bin/mita /usr/local/bin/mita /usr/bin/mieru /usr/local/bin/mieru; do
+        [ -e "$b" ] || continue
+        if dpkg -S "$b" >/dev/null 2>&1; then
+            yellow "  $b 仍被软件包占用，未删除"
+        else
+            rm -f "$b" && echo "  已删除残留文件：$b"
+        fi
+    done
 
     info "4/6 删除文件与配置"
     rm -f "$SNELL_UNIT" /etc/systemd/system/multi-user.target.wants/snell.service
@@ -1223,7 +1243,7 @@ uninstall_all() {
         if [ -e "$p" ] || [ -L "$p" ]; then left+=("$p"); fi
     done
     for u in mita mieru caddy snell-server; do
-        command -v "$u" >/dev/null 2>&1 && left+=("命令 $u 仍在")
+        command -v "$u" >/dev/null 2>&1 && left+=("命令 $u 仍在：$(command -v "$u")")
     done
     for p in "${MIERU_PORT:-}" "${SNELL_PORT:-}" "${NAIVE_PORT:-}"; do
         [ -n "$p" ] || continue
