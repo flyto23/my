@@ -6,7 +6,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.0.3"
+MY_VERSION="1.0.4"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -1132,10 +1132,28 @@ generate_client_files() {
 }
 
 show_info() {
-    generate_client_files || { red "配置尚未生成"; return 1; }
+    local f missing=""
+    for f in "$SHARE_FILE" "$YAML_FILE" "$SINGBOX_FILE" "$MIERU_JSON_FILE"; do
+        [ -f "$f" ] || missing="$missing $f"
+    done
+
+    if [ -n "$missing" ]; then
+        yellow "检测到以下配置文件缺失：$missing"
+        local c
+        c=$(read_tty "是否现在生成？[Y/n]: ")
+        case "$c" in
+            n|N|no|NO) yellow "已跳过生成，仅显示现有信息" ;;
+            *) generate_client_files || { red "生成失败，请检查 state.env 或重新安装"; return 1; } ;;
+        esac
+    fi
+
     echo
     green "==================== 分享链接 ===================="
-    cat "$SHARE_FILE"
+    if [ -f "$SHARE_FILE" ]; then
+        cat "$SHARE_FILE"
+    else
+        yellow "  暂无 $SHARE_FILE"
+    fi
     echo
     green "================ 配置文件存放位置 ================"
     echo "  mihomo（三协议）          : $YAML_FILE"
@@ -1253,7 +1271,7 @@ update_script() {
     cp -f "$tmp" "$CMD_PATH.new" && chmod 755 "$CMD_PATH.new" && mv -f "$CMD_PATH.new" "$CMD_PATH" \
         || { rm -f "$tmp" "$CMD_PATH.new"; red "写入 $CMD_PATH 失败"; return 1; }
     rm -f "$tmp"
-    green "已更新到 ${newver:-新版本}，请重新运行 my；如需刷新客户端配置，请在菜单选择 2. 配置信息"
+    green "已更新到 ${newver:-新版本}，请重新运行 my；如缺少客户端配置文件，菜单 2 会提示生成"
 }
 
 # ── 修改配置 ──────────────────────────────────────────────────────────────────
