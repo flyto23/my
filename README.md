@@ -19,11 +19,11 @@
 | 项目 | 要求 |
 |------|------|
 | 系统 | Debian 11+ / Ubuntu 20.04+ |
-| 架构 | `x86_64` / `arm64`（arm64 的 NaiveProxy Caddy 会现场编译，较慢） |
+| 架构 | `x86_64`（当前仅支持 amd64） |
 | 权限 | root |
 | 依赖 | systemd、curl（缺依赖时脚本自动用 apt 安装） |
 
-> 脚本会检测系统里是否已有 `mita`、`caddy`、`snell-server`。如果已有，会拒绝安装，避免覆盖现有配置。请先手动卸载旧版本。
+> 脚本会检测系统里是否已有 `mita`、`mieru`、`caddy`、`snell-server`。如果已有，会拒绝安装，避免覆盖现有配置。请先手动卸载旧版本。
 
 ## 安装
 
@@ -55,6 +55,8 @@ my
 - **修改配置**：分别修改 mieru / Snell / NaiveProxy 的参数，自动重启服务并重新生成客户端配置
 - **卸载脚本**：删除所有由本脚本产生的服务和文件
 
+> 交互提示里方括号中的内容是默认值，直接回车即可使用；脚本会把实际采用的值回显出来，方便确认。
+
 ## 三种协议能放在同一个配置文件里吗？
 
 可以。mihomo（Clash Meta）支持在同一个文件里放多种协议，`proxies` 列表里可以同时有 mieru、Snell、NaiveProxy。本脚本会生成三份客户端配置：
@@ -64,7 +66,7 @@ my
 | `/etc/my/client.yaml` | mihomo / Clash Meta，包含 mieru、Snell、NaiveProxy 全部节点 | mihomo、Clash Meta、支持 Clash 配置的客户端 |
 | `/etc/my/sing-box.json` | sing-box，包含 Snell、NaiveProxy 节点 | sing-box 1.14+ 主线 |
 | `/etc/my/mieru.json` | sing-box 格式，仅包含 mieru 节点 | Hiddify、mbox 等支持 mieru 出站的 sing-box 分支 |
-| `/etc/my/share.txt` | 所有分享链接（`mierus://`、`snell://`、`naive://`、`naive+https://`） | 任意 |
+| `/etc/my/share.txt` | 分享链接（`mierus://`、`snell://`、`naive://`、`naive+https://`），以及每行一条的 Throne 单节点 JSON | 任意 |
 
 说明：
 
@@ -106,7 +108,7 @@ my
 
 会删除：
 
-- `mita` 服务与软件包
+- `mita` 服务与软件包（以及可能误装的 `mieru` 客户端包）
 - Snell 服务、二进制、配置、`snell` 系统用户
 - Caddy 服务、软件包、NaiveProxy 配置、证书目录
 - `/etc/my` 全部内容
@@ -121,6 +123,8 @@ my
 - Snell v6 的客户端必须使用 `version = 6`，并且 `mode` 与服务端一致。
 - 配置文件中含密码，请勿公开分享。
 - 服务器时间偏差过大会导致 mieru 连不上，脚本会尝试开启 NTP。
+- mieru 服务端命令是 `mita`，安装包为 `mita_<版本>_amd64.deb`；`mieru_<版本>_amd64.deb` 只是客户端。若安装失败提示 mieru，可先执行 `command -v mita` 确认服务端是否装好。
+- 安装中途失败时，已成功的组件会保留；重新运行 `my` 不会重复下载，失败的部分会再次尝试。
 
 ## 许可证
 

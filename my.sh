@@ -3,7 +3,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.0.7"
+MY_VERSION="1.0.8"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -76,9 +76,13 @@ read_tty() {
 }
 
 ask() {
-    local input
-    input=$(read_tty "$1${2:+ [$2]}: ")
-    printf '%s' "${input:-${2:-}}"
+    local input def="${2:-}"
+    input=$(read_tty "$1${def:+ [$def]}: ")
+    if [ -z "$input" ] && [ -n "$def" ]; then
+        # 直接回车时把实际生效的默认值回显到终端，避免看起来“没使用默认值”
+        printf '%s\n' "$def" >/dev/tty 2>/dev/null || true
+    fi
+    printf '%s' "${input:-$def}"
 }
 
 pause() { read_tty "按回车继续..." >/dev/null; }
@@ -274,7 +278,7 @@ latest_snell_version() {
 
 open_port() {
     local p="$1"
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep 'Status: active' >/dev/null; then
         ufw allow "$p/tcp" >/dev/null 2>&1 || true
         FW_TYPE="ufw"
         echo "  ufw 已放行 TCP $p"
@@ -320,8 +324,11 @@ save_state() {
 
 load_state() {
     [ -f "$STATE_FILE" ] || return 1
+    # state.env 里也保存了 MY_VERSION；旧的 state.env 不应覆盖当前脚本版本。
+    local saved_ver="$MY_VERSION"
     # shellcheck disable=SC1090
     . "$STATE_FILE"
+    MY_VERSION="$saved_ver"
     INSTALL_DONE="${INSTALL_DONE:-0}"
     SNELL_MODE="${SNELL_MODE:-default}"
     SNELL_DNS="${SNELL_DNS:-1.1.1.1}"
@@ -345,7 +352,7 @@ prepare_system() {
 check_conflicts() {
     [ -f "$STATE_FILE" ] && return 0
     local c
-    for c in mita caddy snell-server; do
+    for c in mita mieru caddy snell-server; do
         if command -v "$c" >/dev/null 2>&1 || dpkg -s "$c" >/dev/null 2>&1; then
             die "检测到系统已安装 $c。为避免破坏现有配置，请先手动卸载后再运行本脚本"
         fi
@@ -391,7 +398,7 @@ prompt_snell() {
     SNELL_PORT=$(ask_port "  Snell 端口" "${SNELL_PORT:-$(pick_port)}" "${SNELL_PORT:-}")
     USED_PORTS="${USED_PORTS:-} $SNELL_PORT"
     SNELL_PSK=$(ask_psk "  Snell PSK" "${SNELL_PSK:-$(gen_psk)}")
-    SNELL_MODE=$(choose_snell_mode "$SNELL_MODE")
+    SNELL_MODE=$(choose_snell_mode "${SNELL_MODE:-default}")
     SNELL_DNS=$(ask_dns "  Snell DNS" "${SNELL_DNS:-$(default_dns)}")
     [ -n "$SERVER_IP6" ] && SNELL_IPV6="true" || SNELL_IPV6="false"
     echo
@@ -416,33 +423,48 @@ prompt_naive() {
 
 ensure_mita() {
     command -v mita >/dev/null 2>&1 && return 0
-    local latest file url tmp v cand
+    # 注意：mieru_*.deb 是客户端（提供 mieru 命令），mita_*.deb 才是服务端。
+    # 必须下载 mita_*，否则装完没有 mita 命令，安装会静默失败。
+    local latest file="" url tmp v cand
     tmp=$(mktemp -d)
     latest=$(latest_mieru_version)
     for v in "$latest" "$MIERU_FALLBACK"; do
         [ -z "$v" ] && continue
-        file=""
-        for cand in "mieru_${v}_amd64.deb" "mita_${v}_amd64.deb"; do
-            url="https://github.com/enfein/mieru/releases/download/v${v}/${cand}"
-            if curl -fsSL --retry 2 -o "$tmp/$cand" "$url"; then
-                file="$cand"; break
-            fi
-        done
-        [ -n "$file" ] && { info "下载 mita v$v"; break; }
+        cand="mita_${v}_amd64.deb"
+        url="https://github.com/enfein/mieru/releases/download/v${v}/${cand}"
+        if curl -fsSL --retry 2 -o "$tmp/$cand" "$url"; then
+            file="$cand"
+            info "下载 mita v$v"
+            break
+        fi
         [ "$v" = "$MIERU_FALLBACK" ] && break
     done
-    [ -n "$file" ] || { rm -rf "$tmp"; red "下载 mita 失败"; return 1; }
+    if [ -z "$file" ]; then
+        rm -rf "$tmp"
+        red "下载 mita 服务端安装包失败（尝试版本：${latest:-未知} / $MIERU_FALLBACK）"
+        return 1
+    fi
     if curl -fsSL --retry 2 -o "$tmp/$file.sha256.txt" "$url.sha256.txt" 2>/dev/null; then
         (cd "$tmp" && sha256sum -c "$file.sha256.txt" >/dev/null) || { rm -rf "$tmp"; red "mita 校验失败"; return 1; }
     fi
-    dpkg -i "$tmp/$file" >/dev/null 2>&1 || apt-get -f install -y -qq >/dev/null 2>&1 || true
-    dpkg -i "$tmp/$file" >/dev/null 2>&1 || { rm -rf "$tmp"; red "mita 安装失败"; return 1; }
+    if ! dpkg -i "$tmp/$file" >/dev/null 2>&1; then
+        apt-get -f install -y -qq >/dev/null 2>&1 || true
+        if ! dpkg -i "$tmp/$file" >/dev/null 2>&1; then
+            rm -rf "$tmp"
+            red "mita 安装失败：dpkg -i $file"
+            return 1
+        fi
+    fi
     rm -rf "$tmp"
-    command -v mita >/dev/null 2>&1
+    if ! command -v mita >/dev/null 2>&1; then
+        red "mita 已安装但找不到命令，请检查 /usr/bin/mita 是否存在"
+        return 1
+    fi
 }
 
 apply_mieru() {
     local cfg i st
+    command -v mita >/dev/null 2>&1 || { red "未找到 mita 命令，请先安装 mieru 服务端"; return 1; }
     cfg=$(mktemp)
     cat > "$cfg" <<EOF
 {
@@ -492,7 +514,7 @@ ensure_snell_binary() {
 
 apply_snell() {
     local listen="0.0.0.0:${SNELL_PORT}" i
-    [ "$SNELL_IPV6" = "true" ] && listen="0.0.0.0:${SNELL_PORT},[::]:${SNELL_PORT}"
+    [ "${SNELL_IPV6:-false}" = "true" ] && listen="0.0.0.0:${SNELL_PORT},[::]:${SNELL_PORT}"
     getent group "$SNELL_USER" >/dev/null 2>&1 || groupadd --system "$SNELL_USER" 2>/dev/null || true
     if ! getent passwd "$SNELL_USER" >/dev/null 2>&1; then
         useradd --system --gid "$SNELL_USER" --no-create-home --shell /usr/sbin/nologin "$SNELL_USER" 2>/dev/null || true
@@ -958,11 +980,11 @@ install_command() {
 
 install_all() {
     INSTALL_DONE=0
-    local ok=0
-    install_mieru || ok=1
-    install_snell || ok=1
-    install_naive || ok=1
-    if [ "$ok" -eq 0 ]; then
+    local failed=()
+    install_mieru || failed+=("mieru")
+    install_snell || failed+=("Snell")
+    install_naive || failed+=("NaiveProxy")
+    if [ "${#failed[@]}" -eq 0 ]; then
         enable_bbr
         sync_time
         INSTALL_DONE=1
@@ -974,7 +996,8 @@ install_all() {
         return 0
     fi
     save_state
-    red "有组件安装失败，重新运行 my 可重试"
+    red "安装失败：${failed[*]}"
+    red "请查看上方错误信息，修复后重新运行 my 可重试"
     return 1
 }
 
@@ -1010,7 +1033,9 @@ update_script() {
 }
 
 modify_component() {
-    local target="$1" old_var="${target}_PORT" old="${!old_var:-}"
+    local target="$1"
+    local old_var="${target}_PORT"
+    local old="${!old_var:-}"
     USED_PORTS=""
     case "$target" in
         MIERU)
@@ -1094,7 +1119,7 @@ uninstall_all() {
     [ -f "$APP_DIR/.port80" ] && close_port 80
 
     info "卸载软件包与清理文件"
-    dpkg -P mita >/dev/null 2>&1 || apt-get purge -y mita >/dev/null 2>&1 || true
+    dpkg -P mita mieru >/dev/null 2>&1 || apt-get purge -y mita mieru >/dev/null 2>&1 || true
     [ "${CADDY_INSTALLED:-0}" = "1" ] && dpkg -s caddy >/dev/null 2>&1 && { apt-get purge -y caddy >/dev/null 2>&1 || true; }
     rm -f "$CADDY_LIST" "$CADDY_KEYRING" /usr/share/keyrings/caddy-stable-archive-keyring.gpg
     systemctl daemon-reload >/dev/null 2>&1 || true
