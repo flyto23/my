@@ -1,0 +1,11 @@
+# 临时与测试文件
+*.bak
+*.tmp
+*.new
+_test_app/
+test-functions.sh
+
+# 系统杂项
+.DS_Store
+Thumbs.db
+desktop.ini
