@@ -1280,7 +1280,7 @@ purge_self() {
     local p self
     self=$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-$0}")
     for p in "$self" "${BASH_SOURCE[0]:-$0}" "$0" "$CMD_PATH" \
-             "$PWD/my.sh" "$HOME/my.sh" /root/my.sh /tmp/my.sh /usr/local/bin/my.sh; do
+             "$PWD/my.sh" "${HOME:-/root}/my.sh" /root/my.sh /tmp/my.sh /usr/local/bin/my.sh; do
         [ -n "$p" ] || continue
         case "$p" in
             /bin/bash|/usr/bin/bash|/bin/sh|/usr/bin/sh|/dev/*|/proc/*) continue ;;
