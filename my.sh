@@ -6,7 +6,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.0.2"
+MY_VERSION="1.0.3"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -1253,7 +1253,7 @@ update_script() {
     cp -f "$tmp" "$CMD_PATH.new" && chmod 755 "$CMD_PATH.new" && mv -f "$CMD_PATH.new" "$CMD_PATH" \
         || { rm -f "$tmp" "$CMD_PATH.new"; red "写入 $CMD_PATH 失败"; return 1; }
     rm -f "$tmp"
-    green "已更新到 ${newver:-新版本}，请重新运行 my"
+    green "已更新到 ${newver:-新版本}，请重新运行 my；如需刷新客户端配置，请在菜单选择 2. 配置信息"
 }
 
 # ── 修改配置 ──────────────────────────────────────────────────────────────────
@@ -1448,7 +1448,6 @@ main() {
             prepare_system
             install_all || true
         fi
-        generate_client_files >/dev/null 2>&1 || true
         main_menu
     else
         first_install
