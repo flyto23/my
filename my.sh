@@ -3,7 +3,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.2.2"
+MY_VERSION="1.2.5"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -300,7 +300,7 @@ STATE_VARS=(
     MY_VERSION INSTALL_DONE SERVER_IP4 SERVER_IP6
     MIERU_PORT MIERU_USER MIERU_PASS
     SNELL_PORT SNELL_PSK SNELL_MODE SNELL_DNS SNELL_IPV6
-    NAIVE_DOMAIN NAIVE_V4_DOMAIN NAIVE_PORT NAIVE_USER NAIVE_PASS
+    NAIVE_DOMAIN NAIVE_PORT NAIVE_USER NAIVE_PASS
     CADDY_INSTALLED SNELL_USER_CREATED
 )
 
@@ -417,10 +417,8 @@ prompt_snell() {
 
 prompt_naive() {
     cyan "3/3 配置 NaiveProxy"
-    echo "  需要域名已解析到本机；Cloudflare 请使用「仅限 DNS / 灰云」"
-    echo "  IPv6 节点用本机 IPv6 地址直连（SNI 复用下面的域名），不需要额外域名"
-    NAIVE_DOMAIN=$(ask_domain "  主域名" "${NAIVE_DOMAIN:-}")
-    NAIVE_V4_DOMAIN=$(ask_domain "  IPv4 节点域名" "${NAIVE_V4_DOMAIN:-$NAIVE_DOMAIN}")
+    echo "  域名需已解析到本机（Cloudflare 用「仅限 DNS / 灰云」），证书只签这一个域名"
+    NAIVE_DOMAIN=$(ask_domain "  域名" "${NAIVE_DOMAIN:-}")
     local def="${NAIVE_PORT:-443}"
     if [ -z "${NAIVE_PORT:-}" ] && port_in_use "$def"; then def=$(pick_port); fi
     NAIVE_PORT=$(ask_port "  Naive 端口" "$def" "${NAIVE_PORT:-}")
@@ -622,15 +620,32 @@ ensure_naive_binary() {
         && install -m 755 "$tmp/caddy-forwardproxy-naive/caddy" /usr/bin/caddy \
         || { rm -rf "$tmp"; red "安装 NaiveProxy Caddy 失败"; return 1; }
     rm -rf "$tmp"
+    # 装完再确认一次：发行版的 caddy 没有 forward_proxy，装错了一定要立刻报出来
+    case "$(caddy list-modules 2>/dev/null)" in
+        *http.handlers.forward_proxy*) return 0 ;;
+    esac
+    red "当前 caddy 里没有 forward_proxy 模块，naive 无法工作（/usr/bin/caddy 是否被覆盖失败？）"
+    return 1
+}
+
+# 本机自测：Caddy 在听且证书有效，客户端才可能连上。
+# 证书没签下来时这里直接暴露，不再出现“脚本说已就绪、客户端却连不上”。
+naive_selftest() {
+    local i
+    [ -n "${NAIVE_DOMAIN:-}" ] || return 0
+    for i in 1 2 3 4 5 6; do
+        curl -sS -o /dev/null --connect-timeout 3 --max-time 8 \
+            --resolve "${NAIVE_DOMAIN}:${NAIVE_PORT}:127.0.0.1" \
+            "https://${NAIVE_DOMAIN}:${NAIVE_PORT}/" >/dev/null 2>&1 && return 0
+        sleep 3
+    done
+    return 1
 }
 
 apply_naive() {
-    local hosts=":${NAIVE_PORT}" d i
-    # 只把主域名和 IPv4 域名写进证书站点；V6 节点用地址直连，SNI 复用这两个域名之一的证书
-    for d in "$NAIVE_DOMAIN" "$NAIVE_V4_DOMAIN"; do
-        [ -n "$d" ] || continue
-        case ",$hosts," in *",${d}:${NAIVE_PORT},"*) ;; *) hosts="$hosts, ${d}:${NAIVE_PORT}" ;; esac
-    done
+    local hosts=":${NAIVE_PORT}" i
+    # 只给这一个域名签证书；V6 节点用地址直连、SNI 复用这张证书
+    [ -n "${NAIVE_DOMAIN:-}" ] && hosts="$hosts, ${NAIVE_DOMAIN}:${NAIVE_PORT}"
     cat > "$CADDYFILE" <<EOF
 {
   order forward_proxy first
@@ -672,12 +687,31 @@ EOF
     fi
     systemctl enable caddy >/dev/null 2>&1 || true
     systemctl restart caddy >/dev/null 2>&1 || true
-    for i in $(seq 1 8); do
-        systemctl is-active --quiet caddy && return 0
+    for i in $(seq 1 10); do
+        systemctl is-active --quiet caddy && break
         sleep 1
     done
-    yellow "Caddy 未进入运行状态，请检查域名解析与 80/端口放行（查看：journalctl -u caddy -n 50）"
-    return 1
+    if ! systemctl is-active --quiet caddy; then
+        red "Caddy 未能启动，请查看：journalctl -u caddy -n 50"
+        return 1
+    fi
+    # 进程在跑还不够：证书没签下来时客户端一样连不上
+    if naive_selftest; then
+        NAIVE_TLS_OK=1
+        return 0
+    fi
+    NAIVE_TLS_OK=0
+    red "  证书未生效：https://${NAIVE_DOMAIN}:${NAIVE_PORT} 本机自测失败，客户端会连不上"
+    local ra
+    ra=$(journalctl -u caddy -n 200 --no-pager 2>/dev/null | grep -o 'retry after [0-9-]* [0-9:]* UTC' | tail -n1)
+    if [ -n "$ra" ]; then
+        red "  Let's Encrypt 限流（同一域名 7 天内最多 5 张证书）：$ra 之后才能再签这张"
+        red "  想立刻用：换一个新子域名（新域名不在限流范围），重跑一次 3 → 3 即可"
+    else
+        red "  常见原因：80/443 不通（Let's Encrypt 无法验证）/ 域名没解析到本机 / 签发次数超限"
+    fi
+    red "  排查：journalctl -u caddy -n 50 | grep -iE 'acme|certificate|error'"
+    return 0
 }
 
 install_naive() {
@@ -685,21 +719,25 @@ install_naive() {
     ensure_caddy_pkg && ensure_naive_binary || return 1
     open_port 80
     open_port "$NAIVE_PORT"
+    NAIVE_TLS_OK=1
     apply_naive || return 1
-    green "NaiveProxy 已就绪"
+    if [ "$NAIVE_TLS_OK" = "1" ]; then
+        green "NaiveProxy 已就绪"
+    else
+        yellow "NaiveProxy 配置已写入，但证书尚未生效，客户端暂时连不上（见上方红字）"
+    fi
 }
 
 # ── 客户端配置与分享链接 ──────────────────────────────────────────────────────
 
 # 决定 naive 每个栈的“连接地址 + SNI”。
-# v4 用域名；v6 用 IPv6 字面地址直连、SNI 仍用 v4 域名：
-#   v6 域名经常没有 AAAA，或者证书因为 80/443 走不通签不下来，用域名连必然失败；
-#   直连地址不依赖 DNS，SNI 用已经签好证书的域名，TLS 校验才过得去。
+# v4 用域名；v6 用 IPv6 字面地址直连、SNI 用同一个域名：
+#   只有一个域名/一张证书，证书签下来了两种连法就都能过 TLS 校验。
 build_naive_targets() {
-    NAIVE_V4_HOST="${NAIVE_V4_DOMAIN:-$NAIVE_DOMAIN}"
+    NAIVE_V4_HOST="${NAIVE_DOMAIN:-}"
     NAIVE_V4_SNI="$NAIVE_V4_HOST"
     NAIVE_V6_HOST="${SERVER_IP6:-}"
-    NAIVE_V6_SNI="${NAIVE_V4_DOMAIN:-$NAIVE_DOMAIN}"
+    NAIVE_V6_SNI="${NAIVE_DOMAIN:-}"
     [ -n "$NAIVE_V6_HOST" ] || return 0
     info "V6 节点：[$NAIVE_V6_HOST]:$NAIVE_PORT 地址直连，SNI=$NAIVE_V6_SNI（复用该域名的证书）"
 }
@@ -1199,6 +1237,7 @@ uninstall_all() {
         yellow "卸载完成，但以下内容仍在，需手动处理："
         printf '  - %s\n' "${left[@]}"
     fi
+    yellow "提示：证书缓存 /var/lib/caddy 已一并删除，重装时会重新向 Let's Encrypt 申请（同域名 7 天限 5 张）"
     exit 0
 }
 
