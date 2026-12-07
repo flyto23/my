@@ -3,7 +3,7 @@
 
 set -uo pipefail
 
-MY_VERSION="1.2.0"
+MY_VERSION="1.2.2"
 
 APP_DIR="/etc/my"
 STATE_FILE="$APP_DIR/state.env"
@@ -237,7 +237,7 @@ default_dns() {
 public_ipv4() {
     local ip u
     for u in https://api.ipify.org https://ifconfig.me https://ipv4.icanhazip.com; do
-        ip=$(curl -4 -fsS --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]') || true
+        ip=$(curl -4 -fsS --max-time 3 "$u" 2>/dev/null | tr -d '[:space:]') || true
         [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && { printf '%s' "$ip"; return; }
     done
 }
@@ -245,7 +245,7 @@ public_ipv4() {
 public_ipv6() {
     local ip u
     for u in https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.co; do
-        ip=$(curl -6 -fsS --max-time 4 "$u" 2>/dev/null | tr -d '[:space:]') || true
+        ip=$(curl -6 -fsS --max-time 3 "$u" 2>/dev/null | tr -d '[:space:]') || true
         if [[ "$ip" == *:*:* ]]; then
             case "$ip" in fe80:*|fc*|fd*) ;; *) printf '%s' "$ip"; return ;; esac
         fi
@@ -300,7 +300,7 @@ STATE_VARS=(
     MY_VERSION INSTALL_DONE SERVER_IP4 SERVER_IP6
     MIERU_PORT MIERU_USER MIERU_PASS
     SNELL_PORT SNELL_PSK SNELL_MODE SNELL_DNS SNELL_IPV6
-    NAIVE_DOMAIN NAIVE_V4_DOMAIN NAIVE_V6_DOMAIN NAIVE_PORT NAIVE_USER NAIVE_PASS
+    NAIVE_DOMAIN NAIVE_V4_DOMAIN NAIVE_PORT NAIVE_USER NAIVE_PASS
     CADDY_INSTALLED SNELL_USER_CREATED
 )
 
@@ -339,21 +339,23 @@ load_state() {
 
 # ── 安装准备与交互 ────────────────────────────────────────────────────────────
 
-apt_ensure_pkgs() {
-    local p need=()
-    for p in curl ca-certificates unzip openssl gnupg iproute2; do
-        dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
-    done
-    [ "${#need[@]}" -eq 0 ] && return 0
-    info "安装缺失依赖（${need[*]}）"
+# 装包：先直接装，失败才 update 重试，省掉一次多余的 apt-get update
+apt_install() {
     export DEBIAN_FRONTEND=noninteractive
-    if [ -z "$(ls -A /var/lib/apt/lists 2>/dev/null)" ]; then
-        apt-get update -qq >/dev/null 2>&1 || true
-    fi
-    apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || {
-        apt-get update -qq >/dev/null 2>&1 || true
-        apt-get install -y -qq --no-install-recommends "${need[@]}" >/dev/null 2>&1 || true
-    }
+    apt-get install -y -qq --no-install-recommends "$@" >/dev/null 2>&1 && return 0
+    apt-get update -qq >/dev/null 2>&1 || true
+    apt-get install -y -qq --no-install-recommends "$@" >/dev/null 2>&1
+}
+
+# 开局只补马上要用的命令；unzip、gnupg 等到真正用到的那一步再装，缩短启动等待
+apt_ensure_pkgs() {
+    local miss=()
+    command -v curl >/dev/null 2>&1 || miss+=(curl)
+    command -v ss >/dev/null 2>&1 || miss+=(iproute2)
+    [ -e /etc/ssl/certs/ca-certificates.crt ] || miss+=(ca-certificates)
+    [ "${#miss[@]}" -eq 0 ] && return 0
+    info "安装缺失依赖（${miss[*]}），请稍候…"
+    apt_install "${miss[@]}"
     command -v curl >/dev/null 2>&1 || die "curl 不可用，请检查网络"
 }
 
@@ -416,9 +418,9 @@ prompt_snell() {
 prompt_naive() {
     cyan "3/3 配置 NaiveProxy"
     echo "  需要域名已解析到本机；Cloudflare 请使用「仅限 DNS / 灰云」"
+    echo "  IPv6 节点用本机 IPv6 地址直连（SNI 复用下面的域名），不需要额外域名"
     NAIVE_DOMAIN=$(ask_domain "  主域名" "${NAIVE_DOMAIN:-}")
     NAIVE_V4_DOMAIN=$(ask_domain "  IPv4 节点域名" "${NAIVE_V4_DOMAIN:-$NAIVE_DOMAIN}")
-    NAIVE_V6_DOMAIN=$(ask_domain "  IPv6 节点域名" "${NAIVE_V6_DOMAIN:-$NAIVE_DOMAIN}")
     local def="${NAIVE_PORT:-443}"
     if [ -z "${NAIVE_PORT:-}" ] && port_in_use "$def"; then def=$(pick_port); fi
     NAIVE_PORT=$(ask_port "  Naive 端口" "$def" "${NAIVE_PORT:-}")
@@ -511,6 +513,7 @@ install_mieru() {
 ensure_snell_binary() {
     [ -x "$SNELL_BIN" ] && return 0
     local ver url tmp
+    command -v unzip >/dev/null 2>&1 || { info "安装 unzip"; apt_install unzip || { red "unzip 安装失败"; return 1; }; }
     ver=$(latest_snell_version)
     url="https://dl.nssurge.com/snell/snell-server-${ver}-linux-amd64.zip"
     info "下载 Snell $ver"
@@ -590,13 +593,19 @@ ensure_caddy_pkg() {
     # 系统里已有 caddy 就直接用：不接管，卸载时也不动它（只有本脚本装的才记 CADDY_INSTALLED=1）
     command -v caddy >/dev/null 2>&1 && return 0
     info "安装 Caddy"
+    # 先用发行版源：不用 gnupg、不用额外 apt update，最快
+    if apt_install caddy && command -v caddy >/dev/null 2>&1; then
+        CADDY_INSTALLED="1"
+        return 0
+    fi
+    # 发行版源里没有 caddy 时，才加官方 apt 源
+    command -v gpg >/dev/null 2>&1 || { info "安装 gnupg"; apt_install gnupg || { red "gnupg 安装失败"; return 1; }; }
+    info "添加 Caddy 官方 apt 源"
     install -d -m 0755 /etc/apt/keyrings
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
         | gpg --dearmor -o "$CADDY_KEYRING" --yes >/dev/null 2>&1 || true
     printf 'deb [signed-by=%s] https://dl.cloudsmith.io/public/caddy/stable/debian/deb any-version main\n' "$CADDY_KEYRING" > "$CADDY_LIST"
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq --no-install-recommends caddy >/dev/null 2>&1 || { red "Caddy 安装失败"; return 1; }
-    command -v caddy >/dev/null 2>&1 || { red "Caddy 安装后仍找不到命令"; return 1; }
+    apt_install caddy && command -v caddy >/dev/null 2>&1 || { red "Caddy 安装失败"; return 1; }
     CADDY_INSTALLED="1"
 }
 
@@ -617,7 +626,8 @@ ensure_naive_binary() {
 
 apply_naive() {
     local hosts=":${NAIVE_PORT}" d i
-    for d in "$NAIVE_DOMAIN" "$NAIVE_V4_DOMAIN" "$NAIVE_V6_DOMAIN"; do
+    # 只把主域名和 IPv4 域名写进证书站点；V6 节点用地址直连，SNI 复用这两个域名之一的证书
+    for d in "$NAIVE_DOMAIN" "$NAIVE_V4_DOMAIN"; do
         [ -n "$d" ] || continue
         case ",$hosts," in *",${d}:${NAIVE_PORT},"*) ;; *) hosts="$hosts, ${d}:${NAIVE_PORT}" ;; esac
     done
@@ -681,16 +691,29 @@ install_naive() {
 
 # ── 客户端配置与分享链接 ──────────────────────────────────────────────────────
 
+# 决定 naive 每个栈的“连接地址 + SNI”。
+# v4 用域名；v6 用 IPv6 字面地址直连、SNI 仍用 v4 域名：
+#   v6 域名经常没有 AAAA，或者证书因为 80/443 走不通签不下来，用域名连必然失败；
+#   直连地址不依赖 DNS，SNI 用已经签好证书的域名，TLS 校验才过得去。
+build_naive_targets() {
+    NAIVE_V4_HOST="${NAIVE_V4_DOMAIN:-$NAIVE_DOMAIN}"
+    NAIVE_V4_SNI="$NAIVE_V4_HOST"
+    NAIVE_V6_HOST="${SERVER_IP6:-}"
+    NAIVE_V6_SNI="${NAIVE_V4_DOMAIN:-$NAIVE_DOMAIN}"
+    [ -n "$NAIVE_V6_HOST" ] || return 0
+    info "V6 节点：[$NAIVE_V6_HOST]:$NAIVE_PORT 地址直连，SNI=$NAIVE_V6_SNI（复用该域名的证书）"
+}
+
 add_nodes_for_stack() {
-    local ver="$1" ip="$2" ndom="$3" emit_fn="$4"
+    local ver="$1" ip="$2" emit_fn="$3" nhost="$4" nsni="$5"
     [ -n "$ip" ] || return 0
     "$emit_fn" "my-mieru-$ver" mieru "$ip"
     "$emit_fn" "my-snell-$ver" snell "$ip"
-    "$emit_fn" "my-naive-$ver" naive "$ndom"
+    "$emit_fn" "my-naive-$ver" naive "$nhost" "$nsni"
 }
 
 mihomo_emit() {
-    local tag="$1" proto="$2" host="$3"
+    local tag="$1" proto="$2" host="$3" sni="${4:-$3}"
     MIHOMO_NAMES+=("$tag")
     case "$proto" in
         mieru)
@@ -725,7 +748,7 @@ EOF
     port: $NAIVE_PORT
     username: "$(esc "$NAIVE_USER")"
     password: "$(esc "$NAIVE_PASS")"
-    sni: "$(esc "$host")"
+    sni: "$(esc "$sni")"
     udp: true
 EOF
             ;;
@@ -756,8 +779,8 @@ dns:
 
 proxies:
 EOF
-        add_nodes_for_stack v4 "$SERVER_IP4" "$NAIVE_V4_DOMAIN" mihomo_emit
-        add_nodes_for_stack v6 "$SERVER_IP6" "$NAIVE_V6_DOMAIN" mihomo_emit
+        add_nodes_for_stack v4 "$SERVER_IP4" mihomo_emit "$NAIVE_V4_HOST" "$NAIVE_V4_SNI"
+        add_nodes_for_stack v6 "$SERVER_IP6" mihomo_emit "$NAIVE_V6_HOST" "$NAIVE_V6_SNI"
 
         printf '\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n'
         for d in ${MIHOMO_NAMES+"${MIHOMO_NAMES[@]}"}; do printf '      - "%s"\n' "$d"; done
@@ -767,7 +790,7 @@ EOF
 }
 
 singbox_emit() {
-    local tag="$1" proto="$2" host="$3"
+    local tag="$1" proto="$2" host="$3" sni="${4:-$3}"
     [ "$SB_MODE" = "mieru" ] && [ "$proto" != "mieru" ] && return 0
     [ "$SB_MODE" = "main" ] && [ "$proto" = "mieru" ] && return 0
     [ "$SB_FIRST" = "direct" ] && SB_FIRST="$tag"
@@ -811,7 +834,7 @@ EOF
       "server_port": $NAIVE_PORT,
       "username": "$(esc "$NAIVE_USER")",
       "password": "$(esc "$NAIVE_PASS")",
-      "tls": { "enabled": true, "server_name": "$(esc "$host")" }
+      "tls": { "enabled": true, "server_name": "$(esc "$sni")" }
     }
 EOF
 )")
@@ -828,8 +851,8 @@ build_singbox() {
     local outfile="$SINGBOX_FILE"
     [ "$SB_MODE" = "mieru" ] && outfile="$MIERU_JSON_FILE"
 
-    add_nodes_for_stack v4 "$SERVER_IP4" "$NAIVE_V4_DOMAIN" singbox_emit
-    add_nodes_for_stack v6 "$SERVER_IP6" "$NAIVE_V6_DOMAIN" singbox_emit
+    add_nodes_for_stack v4 "$SERVER_IP4" singbox_emit "$NAIVE_V4_HOST" "$NAIVE_V4_SNI"
+    add_nodes_for_stack v6 "$SERVER_IP6" singbox_emit "$NAIVE_V6_HOST" "$NAIVE_V6_SNI"
 
     cat > "$outfile" <<EOF
 {
@@ -870,30 +893,32 @@ EOF
 }
 
 share_stack_block() {
-    local stack="$1" tag_s="$2" bracket_host="$3" ndom="$4" mu mp sp sm nu np lbl
+    local stack="$1" tag_s="$2" bracket_host="$3" nhost="$4" nsni="$5" mu mp sp sm nu np lbl nb
     mu=$(urlencode "$MIERU_USER"); mp=$(urlencode "$MIERU_PASS")
     sp=$(urlencode "$SNELL_PSK"); sm=$(urlencode "$SNELL_MODE")
     nu=$(urlencode "$NAIVE_USER"); np=$(urlencode "$NAIVE_PASS")
     lbl=$(urlencode "my-naive-$tag_s")
+    case "$nhost" in *:*) nb="[$nhost]" ;; *) nb="$nhost" ;; esac   # IPv6 字面地址在链接里必须加方括号
 
-    echo "$stack"
+    echo "# $stack"
     echo "mierus://$mu:$mp@$bracket_host?profile=my-mieru-$tag_s&port=$MIERU_PORT&protocol=TCP&multiplexing=MULTIPLEXING_LOW#my-mieru-$tag_s"
     echo "snell://$sp@$bracket_host:$SNELL_PORT?version=6&mode=$sm#my-snell-$tag_s"
     # naive 的分享链接必须是 naive+https://（Throne / NekoBox / Hiddify 只认这个 scheme，
     # 写成 naive:// 会被判为“不支持的链接类型”直接跳过，所以这里不能再用 naive://）
-    echo "naive+https://$nu:$np@$ndom:$NAIVE_PORT?sni=$ndom#$lbl"
+    echo "naive+https://$nu:$np@$nb:$NAIVE_PORT?sni=$nsni#$lbl"
 }
 
 build_share() {
     {
-        [ -n "$SERVER_IP4" ] && share_stack_block "V4" "v4" "$SERVER_IP4" "$NAIVE_V4_DOMAIN"
-        [ -n "$SERVER_IP6" ] && share_stack_block "V6" "v6" "[$SERVER_IP6]" "$NAIVE_V6_DOMAIN"
+        [ -n "$SERVER_IP4" ] && share_stack_block "V4" "v4" "$SERVER_IP4" "$NAIVE_V4_HOST" "$NAIVE_V4_SNI"
+        [ -n "$SERVER_IP6" ] && share_stack_block "V6" "v6" "[$SERVER_IP6]" "$NAIVE_V6_HOST" "$NAIVE_V6_SNI"
     } > "$SHARE_FILE"
     chmod 600 "$SHARE_FILE"
 }
 
 generate_client_files() {
     load_state || return 1
+    build_naive_targets
     build_mihomo
     build_singbox main
     build_singbox mieru
@@ -1180,6 +1205,7 @@ uninstall_all() {
 # 脚本升级后分享链接/客户端配置文件不会自动重写，用这个入口按现有 state.env 重新生成
 regenerate_outputs() {
     generate_client_files || { red "生成失败：请确认 $STATE_FILE 存在且可读"; return 1; }
+    install_command >/dev/null 2>&1 || true   # 顺便把 /usr/local/bin/my 同步成当前脚本
     green "已按现有配置重新生成客户端文件"
     show_info
 }
